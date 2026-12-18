@@ -1,5 +1,45 @@
 # SGLang: Fast inference for LLMs and multimodal models
 
+## Stable ABI draft: [sglang-kernel](python/sglang/kernels/aot/)
+
+This repo hosts a stable ABI version of the original (CUDA-only for now), meaning this wheel can build with one torch version and run with another. It is purely agent-translated so far and verified with unit tests. Jane Xu has not yet reviewed the code for simplicity/make-sense-ness.
+
+### Compatibility
+
+Each native wheel was reused unchanged across the listed PyTorch runtimes. This is a **kernel** compatibility result, not a claim that the full SGLang application runs on older PyTorch versions. The application still requires PyTorch 2.15.0.
+
+| CUDA 13 wheel | Hardware tested | PyTorch runtimes tested |
+| --- | --- | --- |
+| `sglang-kernel` (this fork) | H100 (x86_64), GB300 (aarch64) | 2.11, 2.13, 2.15 |
+| [sgl-fa3](https://github.com/janeyx99/flash-attention/tree/sglang-fa3/sgl_fa3) | H100 (x86_64) | 2.11, 2.12, 2.13, 2.14.1, 2.15 |
+
+Use the official [sgl-flash-mla 1.0.5](https://pypi.org/project/sgl-flash-mla/1.0.5/) wheel. It already uses the stable ABI. Its package metadata requires PyTorch 2.14.1 or newer.
+
+**Performance:** On H100 with PyTorch 2.15, eager FP8 GEMM took 8.36 → 10.74 µs and InfLLM took 21.89 → 28.24 µs. CUDA Graph replay was essentially unchanged. With FA3 held fixed, Qwen2.5-0.5B-Instruct W8A8 throughput fell 0.94% at batch 1 and 1.17% at batch 8 versus a local upstream build. Greedy tokens and top-5 logprobs matched exactly.
+
+### Install this fork
+
+Run from a fresh checkout in a clean Python 3.11 or 3.12 environment on Linux with an NVIDIA driver compatible with CUDA 13, Git, binutils, Docker Buildx and a Rust toolchain. The commands build the local wheels before installing the application. Installing `sglang` from PyPI alone will not select these builds.
+
+```bash
+set -e
+python -m pip install packaging torch-abi-audit==0.2.0
+work=$(mktemp -d)
+if [ "$(uname -m)" = x86_64 ]; then
+    git clone --single-branch --branch sglang-fa3 https://github.com/janeyx99/flash-attention.git "$work/fa3"
+    git -C "$work/fa3" checkout --detach b743aeaaf036e5e1c69d126c35593ec23b01b3f7
+    python scripts/build_abi_cuda_wheels.py --fa3-source "$work/fa3" --output-dir "$work/wheels"
+else
+    python scripts/build_abi_cuda_wheels.py --output-dir "$work/wheels"
+fi
+python -m pip install ./python "$work"/wheels/*.whl
+python -m pip check
+```
+
+See [build and validation notes](python/sglang/kernels/aot/ABI_MIGRATION.md) to test the kernel wheel independently. The measurements above used native development builds, not the Docker release pipeline.
+
+---
+
 <p align="center" id="sglangtop">
 <img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
 </p>

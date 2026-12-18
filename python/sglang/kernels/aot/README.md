@@ -11,15 +11,17 @@
 
 `sglang-kernel` provides optimized compute primitives for LLM inference engines, enabling efficient inference for large language models and vision-language models through custom kernel operations. The source tree lives under the `python/sglang/kernels/aot/` directory and the Python import path remains `sgl_kernel`.
 
+## Stable ABI draft
+
+This repo hosts a stable ABI version of the original (CUDA-only for now), meaning this wheel can build with one torch version and run with another. It is purely agent-translated so far and verified with unit tests. Jane Xu has not yet reviewed the code for simplicity/make-sense-ness.
+
 ## Installation
+
 CUDA wheels require PyTorch 2.11 or newer with a compatible CUDA runtime.
 This is the kernel package's minimum, not the SGLang application's PyTorch pin.
-See [CUDA stable ABI](ABI_MIGRATION.md) for build and validation details.
-
-```bash
-# Latest version
-pip3 install sglang-kernel --upgrade
-```
+See [CUDA stable ABI](ABI_MIGRATION.md) for build and validation details, or
+[install this fork](../../../../README.md#install-this-fork) with its companion wheels.
+Installing `sglang-kernel` from PyPI alone installs the upstream package.
 
 ## Building from Source
 Requires
