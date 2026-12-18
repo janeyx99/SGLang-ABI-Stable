@@ -1,0 +1,82 @@
+name: Validate CUDA ABI wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Native build architecture
+        type: choice
+        options: [x86_64, aarch64]
+        default: x86_64
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'sgl-project/sglang' && github.ref == 'refs/heads/main'
+    runs-on: ${{ inputs.arch == 'aarch64' && 'arm-kernel-build-node' || 'x64-kernel-build-node' }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check ABI audit failure handling
+        run: |
+          python -m pip install packaging pytest torch-abi-audit==0.2.0
+          python -m pytest --noconftest test/manual/test_abi_cuda_audit.py -q
+      # Companion checkouts are local-only; release jobs validate upstream wheels.
+      - name: Build and audit sglang-kernel
+        env:
+          BUILD_JOBS: "8"
+          NVCC_THREADS: "2"
+          BUILD_ARCH: ${{ inputs.arch }}
+        run: |
+          python scripts/build_abi_cuda_wheels.py \
+            --arch "${BUILD_ARCH}" \
+            --work-dir "${RUNNER_TEMP}/abi-sources-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --output-dir "${RUNNER_TEMP}/abi-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abi-cu134-${{ inputs.arch }}
+          path: ${{ runner.temp }}/abi-wheels-${{ github.run_id }}-${{ github.run_attempt }}/*
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ${{ inputs.arch == 'aarch64' && '2-gpu-gb300' || '1-gpu-h100' }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - { torch: "2.11.0", channel: cu130 }
+          - { torch: "2.15.0", channel: cu134 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: abi-cu134-${{ inputs.arch }}
+          path: dist/
+      - uses: ./.github/actions/setup-test-venv
+      - name: Load the same wheel on the minimum and release runtimes
+        run: |
+          python3 -m pip install "torch==${{ matrix.torch }}" --index-url "https://download.pytorch.org/whl/${{ matrix.channel }}"
+          python3 -m pip install numpy pytest
+          python3 -m pip install --no-deps dist/*.whl
+          python3 - <<'PY'
+          import torch
+          assert torch.cuda.is_available()
+          import sgl_kernel
+          from sgl_kernel.infllm_v2._loader import load_infllm_ops
+
+          print(torch.__version__, sgl_kernel.__file__)
+          assert torch.ops.sgl_kernel.rmsnorm.default is not None
+          assert load_infllm_ops().varlen_fwd_stage1.default is not None
+          PY
+          python3 -m pytest --noconftest -q \
+            python/sglang/kernels/aot/tests/test_{stable_abi,infllm_stable_abi}.py

@@ -1,12 +1,38 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+
+#include "attention/attention_ops.h"
+
+#ifdef TORCH_TARGET_VERSION
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/headeronly/util/Exception.h>
+
+#include "sgl_kernel_cuda_stream.h"
+#else
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include <algorithm>
-#include <cstdint>
-#include <optional>
-
 #include "pytorch_extension_utils.h"
+#endif
+
+namespace {
+
+inline cudaStream_t GetCurrentCUDAStream(const SglTensor& tensor) {
+#ifdef TORCH_TARGET_VERSION
+  return sgl_kernel::stable::get_current_cuda_stream(tensor.get_device_index());
+#else
+  return at::cuda::getCurrentCUDAStream();
+#endif
+}
+
+}  // namespace
 
 // Helper functions to convert between different data types
 // (float, half, bfloat16) for the merge attention states kernel.
@@ -110,28 +136,28 @@ __global__ void merge_attn_states_kernel(
 // The following macro is used to dispatch the conversion function based on
 // the output data type. The FN is a macro that calls a function with
 // template<typename scalar_t>.
-#define DISPATCH_BY_SCALAR_DTYPE(scalar_dtype, fn)                      \
-  {                                                                     \
-    if (scalar_dtype == at::ScalarType::Float) {                        \
-      fn(float);                                                        \
-    } else if (scalar_dtype == at::ScalarType::Half) {                  \
-      fn(half);                                                         \
-    } else if (scalar_dtype == at::ScalarType::BFloat16) {              \
-      fn(__nv_bfloat16);                                                \
-    } else {                                                            \
-      TORCH_CHECK(false, "Unsupported data type of O: ", scalar_dtype); \
-    }                                                                   \
+#define DISPATCH_BY_SCALAR_DTYPE(scalar_dtype, fn)                          \
+  {                                                                         \
+    if (scalar_dtype == SglScalarType::Float) {                             \
+      fn(float);                                                            \
+    } else if (scalar_dtype == SglScalarType::Half) {                       \
+      fn(half);                                                             \
+    } else if (scalar_dtype == SglScalarType::BFloat16) {                   \
+      fn(__nv_bfloat16);                                                    \
+    } else {                                                                \
+      SGL_TORCH_CHECK(false, "Unsupported data type of O: ", scalar_dtype); \
+    }                                                                       \
   }
 
 #define LAUNCH_MERGE_ATTN_STATES(scalar_t, NUM_THREADS)                          \
   {                                                                              \
     merge_attn_states_kernel<scalar_t, NUM_THREADS><<<grid, block, 0, stream>>>( \
-        reinterpret_cast<scalar_t*>(output.data_ptr()),                          \
-        reinterpret_cast<float*>(output_lse.data_ptr()),                         \
-        reinterpret_cast<scalar_t*>(prefix_output.data_ptr()),                   \
-        reinterpret_cast<float*>(prefix_lse.data_ptr()),                         \
-        reinterpret_cast<scalar_t*>(suffix_output.data_ptr()),                   \
-        reinterpret_cast<float*>(suffix_lse.data_ptr()),                         \
+        reinterpret_cast<scalar_t*>(SGL_MUTABLE_DATA_PTR(output)),               \
+        reinterpret_cast<float*>(SGL_MUTABLE_DATA_PTR(output_lse)),              \
+        reinterpret_cast<const scalar_t*>(SGL_CONST_DATA_PTR(prefix_output)),    \
+        reinterpret_cast<const float*>(SGL_CONST_DATA_PTR(prefix_lse)),          \
+        reinterpret_cast<const scalar_t*>(SGL_CONST_DATA_PTR(suffix_output)),    \
+        reinterpret_cast<const float*>(SGL_CONST_DATA_PTR(suffix_lse)),          \
         num_tokens,                                                              \
         num_heads,                                                               \
         head_size);                                                              \
@@ -151,36 +177,44 @@ __global__ void merge_attn_states_kernel(
  */
 template <typename scalar_t>
 void merge_attn_states_launcher(
-    const at::Tensor& prefix_output,  // [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
-    const at::Tensor& prefix_lse,     // [NUM_TOKENS, NUM_HEADS]
-    const at::Tensor& suffix_output,  // [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
-    const at::Tensor& suffix_lse,     // [NUM_TOKENS, NUM_HEADS]
-    at::Tensor& output,               // [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
-    at::Tensor& output_lse            // [NUM_TOKENS, NUM_HEADS]
+    const SglTensor& prefix_output,  // [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
+    const SglTensor& prefix_lse,     // [NUM_TOKENS, NUM_HEADS]
+    const SglTensor& suffix_output,  // [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
+    const SglTensor& suffix_lse,     // [NUM_TOKENS, NUM_HEADS]
+    SglTensor& output,               // [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
+    SglTensor& output_lse            // [NUM_TOKENS, NUM_HEADS]
 ) {
   constexpr uint NUM_THREADS = 128;
   const uint num_tokens = output.size(0);
   const uint num_heads = output.size(1);
   const uint head_size = output.size(2);
   const uint pack_size = 16 / sizeof(scalar_t);
-  TORCH_CHECK(
+  SGL_TORCH_CHECK(
       head_size > 0 && head_size % pack_size == 0, "headsize must be a positive multiple of pack_size:", pack_size);
   // Process one pack elements per thread. for float, the
   // pack_size is 4 for half/bf16, the pack_size is 8.
   const uint threads_per_head = head_size / pack_size;
   const uint total_threads = num_tokens * num_heads * threads_per_head;
 
-  // An empty grid is an invalid launch configuration.
   if (total_threads == 0) return;
 
   dim3 block(NUM_THREADS);
   dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
 
+#ifdef TORCH_TARGET_VERSION
+  const torch::stable::accelerator::DeviceGuard device_guard(prefix_output.get_device_index());
+#else
   const c10::cuda::OptionalCUDAGuard device_guard(prefix_output.device());
-  auto stream = at::cuda::getCurrentCUDAStream();
+#endif
+  auto stream = GetCurrentCUDAStream(prefix_output);
 
   LAUNCH_MERGE_ATTN_STATES(scalar_t, NUM_THREADS);
+#ifdef TORCH_TARGET_VERSION
+  const auto err = cudaGetLastError();
+  STD_TORCH_CHECK(err == cudaSuccess, "CUDA error: ", cudaGetErrorString(err));
+#else
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
 }
 
 #define CALL_MERGE_ATTN_STATES_LAUNCHER(scalar_t)                                 \
@@ -189,38 +223,97 @@ void merge_attn_states_launcher(
   }
 
 void merge_state_v2(
-    at::Tensor v_a, at::Tensor s_a, at::Tensor v_b, at::Tensor s_b, at::Tensor v_merged, at::Tensor s_merged) {
-  // Input tensors must be contiguous
-  CHECK_INPUT(v_a);       // v_a prefix_output (seq_len, num_heads, head_dim)
-  CHECK_INPUT(s_a);       // s_a prefix_lse (seq_len, num_heads)
-  CHECK_INPUT(v_b);       // v_b suffix_output (seq_len, num_heads, head_dim)
-  CHECK_INPUT(s_b);       // s_b suffix_lse (seq_len, num_heads)
-  CHECK_INPUT(v_merged);  // v_merged output (seq_len, num_heads, head_dim)
-  CHECK_INPUT(s_merged);  // s_merged output_lse (seq_len, num_heads)
-  auto device = v_a.device();
-  CHECK_EQ(s_a.device(), device);
-  CHECK_EQ(v_b.device(), device);
-  CHECK_EQ(s_b.device(), device);
-  CHECK_EQ(v_merged.device(), device);
-  CHECK_EQ(s_merged.device(), device);
-  CHECK_DIM(3, v_a);
-  CHECK_DIM(2, s_a);
-  CHECK_DIM(3, v_b);
-  CHECK_DIM(2, s_b);
-  CHECK_SHAPE(v_a, v_b);
-  CHECK_SHAPE(s_a, s_b);
-  CHECK_EQ(v_a.size(0), s_a.size(0));
-  CHECK_EQ(v_a.size(1), s_b.size(1));
-  CHECK_SHAPE(v_merged, v_a);
-  CHECK_SHAPE(s_merged, s_a);
-  CHECK_EQ(v_a.dtype(), v_merged.dtype());
-  CHECK_EQ(v_b.dtype(), v_merged.dtype());
-  CHECK_EQ(s_a.scalar_type(), at::ScalarType::Float);
-  CHECK_EQ(s_b.scalar_type(), at::ScalarType::Float);
-  CHECK_EQ(s_merged.scalar_type(), at::ScalarType::Float);
+    SglTensor v_a, SglTensor s_a, SglTensor v_b, SglTensor s_b, SglTensor v_merged, SglTensor s_merged) {
+  auto check_input = [](const SglTensor& t, const char* name) {
+    SGL_TORCH_CHECK(t.is_cuda(), name, " must be a CUDA tensor");
+    SGL_TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
+  };
+  auto check_sizes = [](const SglTensor& a, const SglTensor& b, const char* lhs, const char* rhs) {
+    SGL_TORCH_CHECK(a.dim() == b.dim(), lhs, ".dim() != ", rhs, ".dim()");
+    const auto a_sizes = a.sizes();
+    const auto b_sizes = b.sizes();
+    for (int64_t i = 0; i < a.dim(); ++i) {
+      SGL_TORCH_CHECK(a_sizes[i] == b_sizes[i], lhs, ".size(", i, ") != ", rhs, ".size(", i, ")");
+    }
+  };
+  check_input(v_a, "v_a");
+  check_input(s_a, "s_a");
+  check_input(v_b, "v_b");
+  check_input(s_b, "s_b");
+  check_input(v_merged, "v_merged");
+  check_input(s_merged, "s_merged");
+  const auto device = v_a.device();
+  SGL_TORCH_CHECK(s_a.device() == device, "CHECK_EQ(s_a.device(), device) failed");
+  SGL_TORCH_CHECK(v_b.device() == device, "CHECK_EQ(v_b.device(), device) failed");
+  SGL_TORCH_CHECK(s_b.device() == device, "CHECK_EQ(s_b.device(), device) failed");
+  SGL_TORCH_CHECK(v_merged.device() == device, "CHECK_EQ(v_merged.device(), device) failed");
+  SGL_TORCH_CHECK(s_merged.device() == device, "CHECK_EQ(s_merged.device(), device) failed");
+  SGL_TORCH_CHECK(v_a.dim() == 3, "v_a must be a 3D tensor");
+  SGL_TORCH_CHECK(s_a.dim() == 2, "s_a must be a 2D tensor");
+  SGL_TORCH_CHECK(v_b.dim() == 3, "v_b must be a 3D tensor");
+  SGL_TORCH_CHECK(s_b.dim() == 2, "s_b must be a 2D tensor");
+  check_sizes(v_a, v_b, "v_a", "v_b");
+  check_sizes(s_a, s_b, "s_a", "s_b");
+  SGL_TORCH_CHECK(v_a.size(0) == s_a.size(0), "CHECK_EQ(v_a.size(0), s_a.size(0)) failed");
+  SGL_TORCH_CHECK(v_a.size(1) == s_b.size(1), "CHECK_EQ(v_a.size(1), s_b.size(1)) failed");
+  check_sizes(v_merged, v_a, "v_merged", "v_a");
+  check_sizes(s_merged, s_a, "s_merged", "s_a");
+  SGL_TORCH_CHECK(v_a.scalar_type() == v_merged.scalar_type(), "CHECK_EQ(v_a.dtype(), v_merged.dtype()) failed");
+  SGL_TORCH_CHECK(v_b.scalar_type() == v_merged.scalar_type(), "CHECK_EQ(v_b.dtype(), v_merged.dtype()) failed");
+  SGL_TORCH_CHECK(
+      s_a.scalar_type() == SglScalarType::Float, "CHECK_EQ(s_a.scalar_type(), at::ScalarType::Float) failed");
+  SGL_TORCH_CHECK(
+      s_b.scalar_type() == SglScalarType::Float, "CHECK_EQ(s_b.scalar_type(), at::ScalarType::Float) failed");
+  SGL_TORCH_CHECK(
+      s_merged.scalar_type() == SglScalarType::Float, "CHECK_EQ(s_merged.scalar_type(), at::ScalarType::Float) failed");
   // The kernel accesses these tensors in 128-bit packs.
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(v_a.data_ptr()) % 16 == 0, "v_a must be 16-byte aligned");
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(v_b.data_ptr()) % 16 == 0, "v_b must be 16-byte aligned");
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(v_merged.data_ptr()) % 16 == 0, "v_merged must be 16-byte aligned");
+  SGL_TORCH_CHECK(reinterpret_cast<uintptr_t>(v_a.const_data_ptr()) % 16 == 0, "v_a must be 16-byte aligned");
+  SGL_TORCH_CHECK(reinterpret_cast<uintptr_t>(v_b.const_data_ptr()) % 16 == 0, "v_b must be 16-byte aligned");
+  SGL_TORCH_CHECK(reinterpret_cast<uintptr_t>(v_merged.const_data_ptr()) % 16 == 0, "v_merged must be 16-byte aligned");
+#ifdef TORCH_TARGET_VERSION
+  const auto output_scalar_type = v_merged.scalar_type();
+  if (output_scalar_type == SglScalarType::Float) {
+    CALL_MERGE_ATTN_STATES_LAUNCHER(float);
+  } else if (output_scalar_type == SglScalarType::Half) {
+    CALL_MERGE_ATTN_STATES_LAUNCHER(half);
+  } else if (output_scalar_type == SglScalarType::BFloat16) {
+    CALL_MERGE_ATTN_STATES_LAUNCHER(__nv_bfloat16);
+  } else {
+    const char* output_type_name = torch::headeronly::toString(output_scalar_type);
+    switch (output_scalar_type) {
+      case SglScalarType::Byte:
+        output_type_name = "unsigned char";
+        break;
+      case SglScalarType::Char:
+        output_type_name = "signed char";
+        break;
+      case SglScalarType::Short:
+        output_type_name = "short int";
+        break;
+      case SglScalarType::Int:
+        output_type_name = "int";
+        break;
+      case SglScalarType::Long:
+        output_type_name = "long int";
+        break;
+      case SglScalarType::Double:
+        output_type_name = "double";
+        break;
+      case SglScalarType::Bool:
+        output_type_name = "bool";
+        break;
+      case SglScalarType::ComplexFloat:
+        output_type_name = "c10::complex<float>";
+        break;
+      case SglScalarType::ComplexDouble:
+        output_type_name = "c10::complex<double>";
+        break;
+      default:
+        break;
+    }
+    STD_TORCH_CHECK(false, "Unsupported data type of O: ", output_type_name);
+  }
+#else
   DISPATCH_BY_SCALAR_DTYPE(v_merged.dtype(), CALL_MERGE_ATTN_STATES_LAUNCHER);
+#endif
 }

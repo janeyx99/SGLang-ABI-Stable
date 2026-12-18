@@ -93,7 +93,8 @@ RUN set -eux; \
     mkdir -p /usr/lib/${ARCH}-linux-gnu/; \
     ln -sf /usr/local/cuda-${CUDA_VERSION}/targets/${_LIB}-linux/lib/stubs/libcuda.so /usr/lib/${ARCH}-linux-gnu/libcuda.so
 
-# Install Python dependencies (torch + build tools)
+# Use release Torch headers and CUDA together. TORCH_TARGET_VERSION on the
+# CMake targets, not the build environment, sets the stable ABI floor (2.11).
 RUN --mount=type=cache,id=sgl-kernel-pip,target=/root/.cache/pip \
     set -eux; \
     case "${CUDA_VERSION}" in \

@@ -80,15 +80,10 @@ jobs:
           BUILD_JOBS: 8
           NVCC_THREADS: 8
 
-      - name: Check wheel tags
-        working-directory: python/sglang/kernels/aot
+      - name: Audit CUDA tags, Torch requirement and native libraries
         run: |
-          set -eux
-          ls -lh dist/
-          for w in dist/*.whl; do
-            case "$w" in *+cu134-*) ;; *) echo "::error::$w is not tagged +cu134"; exit 1 ;; esac
-            unzip -p "$w" '*.dist-info/METADATA' | grep -x 'Requires-Dist: torch==2.15.0'
-          done
+          python -m pip install packaging torch-abi-audit==0.2.0
+          python scripts/audit_cuda_wheels.py python/sglang/kernels/aot/dist/*.whl
 
       - name: Strip +cu134 local version for PyPI upload
         working-directory: python/sglang/kernels/aot
@@ -114,6 +109,9 @@ jobs:
             rm -rf "$tmp"
           done
           ls -lh dist-pypi/
+
+      - name: Audit repacked PyPI wheels
+        run: python scripts/audit_cuda_wheels.py --pypi python/sglang/kernels/aot/dist-pypi/*.whl
 
       - name: Upload to PyPI
         working-directory: python/sglang/kernels/aot

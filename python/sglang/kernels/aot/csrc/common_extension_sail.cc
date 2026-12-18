@@ -16,6 +16,10 @@ limitations under the License.
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include "elementwise/elementwise_ops.h"
+#include "gemm/gemm_ops.h"
+#include "mamba/causal_conv1d_ops.h"
+#include "moe/moe_ops.h"
 #include "sgl_kernel_ops.h"
 
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
