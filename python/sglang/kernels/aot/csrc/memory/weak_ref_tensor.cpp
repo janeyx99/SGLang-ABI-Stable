@@ -26,7 +26,7 @@ limitations under the License.
 SglTensor weak_ref_tensor(const SglTensor& tensor) {
   SGL_TORCH_CHECK(tensor.is_cuda(), "weak_ref_tensor expects a CUDA tensor");
 
-  void* data_ptr = SGL_MUTABLE_DATA_PTR(tensor);
+  void* data_ptr = tensor.mutable_data_ptr();
 #ifdef TORCH_TARGET_VERSION
   SGL_TORCH_CHECK(
       data_ptr != nullptr, "The specified pointer resides on host memory and is not registered with any CUDA device.");

@@ -1,4 +1,9 @@
 #include <cutlass/arch/arch.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <string>
 
@@ -23,14 +28,6 @@
 #include "cutlass/util/reference/device/gemm.h"
 #include "cutlass/util/reference/device/tensor_compare.h"
 #include "cutlass/util/tensor_view_io.h"
-
-#ifdef TORCH_TARGET_VERSION
-#include <torch/csrc/stable/accelerator.h>
-#include <torch/csrc/stable/ops.h>
-#include <torch/csrc/stable/tensor.h>
-#include <torch/headeronly/core/ScalarType.h>
-#include <torch/headeronly/util/Exception.h>
-
 #include "moe/moe_ops.h"
 #include "moe/moe_stable_utils.h"
 #include "sgl_kernel_cuda_device.h"
@@ -39,7 +36,6 @@
 using TorchTensor = torch::stable::Tensor;
 using ScalarType = torch::headeronly::ScalarType;
 
-#define SGL_CHECK(...) STD_TORCH_CHECK(__VA_ARGS__)
 #define SGL_CHECK_NO_MSG(condition_)                                                                  \
   STD_TORCH_CHECK(                                                                                    \
       (condition_),                                                                                   \
@@ -52,53 +48,12 @@ using ScalarType = torch::headeronly::ScalarType;
       "Expected " condition_text_                                                                     \
       " to be true, but got false.  (Could this error message be improved?  If so, please report an " \
       "enhancement request to PyTorch.)")
-#define SGL_CHECK_NOT_IMPLEMENTED(condition_, ...) STD_TORCH_CHECK((condition_), "NotImplementedError: ", __VA_ARGS__)
 #define SGL_CONST_RAW_PTR(tensor_) const_cast<void*>((tensor_).const_data_ptr())
-#define SGL_MUTABLE_RAW_PTR(tensor_) (tensor_).mutable_data_ptr()
-#define SGL_CURRENT_DEVICE_INDEX() torch::stable::accelerator::getCurrentDeviceIndex()
-#define SGL_CURRENT_DEVICE_PROPERTIES() (&sgl_kernel::stable::get_cached_device_properties())
-#define SGL_DEVICE_GUARD(name_, tensor_)                                                           \
-  STD_TORCH_CHECK((tensor_).is_cuda(), "CUDAGuardImpl initialized with non-CUDA DeviceType: cpu"); \
-  const torch::stable::accelerator::DeviceGuard name_((tensor_).get_device_index())
-#define SGL_TENSOR_CUDA_STREAM(tensor_) sgl_kernel::stable::get_current_cuda_stream((tensor_).get_device_index())
-#define SGL_NEW_EMPTY_INT64(self_, size_) \
-  sgl_kernel::moe::stable::empty_contiguous_like((self_), (size_), ScalarType::Long)
-#define SGL_TRANSPOSE(tensor_, dim0_, dim1_) torch::stable::transpose((tensor_), (dim0_), (dim1_))
 
 inline int get_current_sm_version() {
   const auto& device_prop = sgl_kernel::stable::get_cached_device_properties();
   return device_prop.major * 10 + device_prop.minor;
 }
-
-#define SGL_GET_SM_VERSION() get_current_sm_version()
-#else
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/all.h>
-
-#include "utils.h"
-
-using TorchTensor = torch::Tensor;
-using ScalarType = at::ScalarType;
-
-#define SGL_CHECK(...) TORCH_CHECK(__VA_ARGS__)
-#define SGL_CHECK_NO_MSG(condition_) TORCH_CHECK(condition_)
-#define SGL_CHECK_NO_MSG_TEXT(condition_, condition_text_) TORCH_CHECK(condition_)
-#define SGL_CHECK_NOT_IMPLEMENTED(...) TORCH_CHECK_NOT_IMPLEMENTED(__VA_ARGS__)
-#define SGL_CONST_RAW_PTR(tensor_) (tensor_).data_ptr()
-#define SGL_MUTABLE_RAW_PTR(tensor_) (tensor_).data_ptr()
-#define SGL_CURRENT_DEVICE_INDEX() c10::cuda::current_device()
-#define SGL_CURRENT_DEVICE_PROPERTIES() at::cuda::getCurrentDeviceProperties()
-#define SGL_DEVICE_GUARD(name_, tensor_) \
-  at::cuda::CUDAGuard name_ {            \
-    (char)(tensor_).get_device()         \
-  }
-#define SGL_TENSOR_CUDA_STREAM(tensor_) at::cuda::getCurrentCUDAStream((tensor_).get_device())
-#define SGL_NEW_EMPTY_INT64(self_, size_) \
-  torch::empty((size_), torch::TensorOptions().dtype(torch::kInt64).device((self_).device()))
-#define SGL_TRANSPOSE(tensor_, dim0_, dim1_) (tensor_).transpose((dim0_), (dim1_))
-#define SGL_GET_SM_VERSION() getSMVersion()
-#endif
 
 #include "cutlass_moe_helper.cu"
 
@@ -199,14 +154,14 @@ void launch_sm90_fp8_blockwise_scaled_group_mm(
       reinterpret_cast<typename ScheduleConfig::LayoutSFB*>(SGL_CONST_RAW_PTR(layout_sfb))};
 
   cutlass::KernelHardwareInfo hw_info;
-  hw_info.device_id = SGL_CURRENT_DEVICE_INDEX();
-  hw_info.sm_count = SGL_CURRENT_DEVICE_PROPERTIES()->multiProcessorCount;
+  hw_info.device_id = torch::stable::accelerator::getCurrentDeviceIndex();
+  hw_info.sm_count = sgl_kernel::stable::get_cached_device_properties().multiProcessorCount;
 
   typename GemmKernel::EpilogueArguments epilogue_args{
       {},
       nullptr,
       static_cast<StrideC*>(SGL_CONST_RAW_PTR(stride_c)),
-      static_cast<ElementD**>(SGL_MUTABLE_RAW_PTR(out_ptrs)),
+      static_cast<ElementD**>(out_ptrs.mutable_data_ptr()),
       static_cast<StrideC*>(SGL_CONST_RAW_PTR(stride_c))};
 
   UnderlyingProblemShape* problem_sizes_as_shapes =
@@ -218,17 +173,18 @@ void launch_sm90_fp8_blockwise_scaled_group_mm(
       epilogue_args,
       hw_info};
 
-  SGL_DEVICE_GUARD(device_guard, a_ptrs);
-  const cudaStream_t stream = SGL_TENSOR_CUDA_STREAM(a_ptrs);
+  STD_TORCH_CHECK(a_ptrs.is_cuda(), "CUDAGuardImpl initialized with non-CUDA DeviceType: cpu");
+  const torch::stable::accelerator::DeviceGuard device_guard(a_ptrs.get_device_index());
+  const cudaStream_t stream = sgl_kernel::stable::get_current_cuda_stream(a_ptrs.get_device_index());
 
   auto can_implement_status = gemm_op.can_implement(args);
-  SGL_CHECK(can_implement_status == cutlass::Status::kSuccess, "Failed to implement GEMM");
+  STD_TORCH_CHECK(can_implement_status == cutlass::Status::kSuccess, "Failed to implement GEMM");
 
-  auto status = gemm_op.initialize(args, SGL_MUTABLE_RAW_PTR(workspace), stream);
-  SGL_CHECK(status == cutlass::Status::kSuccess, "Failed to initialize GEMM");
+  auto status = gemm_op.initialize(args, workspace.mutable_data_ptr(), stream);
+  STD_TORCH_CHECK(status == cutlass::Status::kSuccess, "Failed to initialize GEMM");
 
   status = gemm_op.run(stream);
-  SGL_CHECK(status == cutlass::Status::kSuccess, "Failed to run GEMM");
+  STD_TORCH_CHECK(status == cutlass::Status::kSuccess, "Failed to run GEMM");
 }
 
 template <typename OutType, typename ScheduleConfig, typename LayoutD>
@@ -326,7 +282,7 @@ void launch_sm100_fp8_blockwise_scaled_group_mm(
       {},
       nullptr,
       static_cast<StrideC*>(SGL_CONST_RAW_PTR(stride_c)),
-      static_cast<ElementD**>(SGL_MUTABLE_RAW_PTR(out_ptrs)),
+      static_cast<ElementD**>(out_ptrs.mutable_data_ptr()),
       static_cast<StrideC*>(SGL_CONST_RAW_PTR(stride_c))};
 
   UnderlyingProblemShape* problem_sizes_as_shapes =
@@ -338,17 +294,18 @@ void launch_sm100_fp8_blockwise_scaled_group_mm(
       epilogue_args,
       hw_info};
 
-  SGL_DEVICE_GUARD(device_guard, a_ptrs);
-  const cudaStream_t stream = SGL_TENSOR_CUDA_STREAM(a_ptrs);
+  STD_TORCH_CHECK(a_ptrs.is_cuda(), "CUDAGuardImpl initialized with non-CUDA DeviceType: cpu");
+  const torch::stable::accelerator::DeviceGuard device_guard(a_ptrs.get_device_index());
+  const cudaStream_t stream = sgl_kernel::stable::get_current_cuda_stream(a_ptrs.get_device_index());
 
   auto can_implement_status = gemm_op.can_implement(args);
-  SGL_CHECK(can_implement_status == cutlass::Status::kSuccess, "Failed to implement GEMM");
+  STD_TORCH_CHECK(can_implement_status == cutlass::Status::kSuccess, "Failed to implement GEMM");
 
-  auto status = gemm_op.initialize(args, SGL_MUTABLE_RAW_PTR(workspace), stream);
-  SGL_CHECK(status == cutlass::Status::kSuccess, "Failed to initialize GEMM");
+  auto status = gemm_op.initialize(args, workspace.mutable_data_ptr(), stream);
+  STD_TORCH_CHECK(status == cutlass::Status::kSuccess, "Failed to initialize GEMM");
 
   status = gemm_op.run(stream);
-  SGL_CHECK(status == cutlass::Status::kSuccess, "Failed to run GEMM");
+  STD_TORCH_CHECK(status == cutlass::Status::kSuccess, "Failed to run GEMM");
 }
 
 template <typename OutType>
@@ -408,12 +365,13 @@ void sm100_fp8_blockwise_group_mm_dispatch_shape(
     using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
   };
   int num_experts = (int)expert_offsets.size(0);
-  TorchTensor problem_sizes_transpose = SGL_NEW_EMPTY_INT64(a, num_experts * 3);
-  TorchTensor output_t = SGL_TRANSPOSE(output, 0, 1);
-  TorchTensor a_t = SGL_TRANSPOSE(a, 0, 1);
-  TorchTensor b_t = SGL_TRANSPOSE(b, 1, 2);
-  TorchTensor scales_a_t = SGL_TRANSPOSE(scales_a, 0, 1);
-  TorchTensor scales_b_t = SGL_TRANSPOSE(scales_b, 1, 2);
+  TorchTensor problem_sizes_transpose =
+      sgl_kernel::moe::stable::empty_contiguous_like(a, num_experts * 3, ScalarType::Long);
+  TorchTensor output_t = torch::stable::transpose(output, 0, 1);
+  TorchTensor a_t = torch::stable::transpose(a, 0, 1);
+  TorchTensor b_t = torch::stable::transpose(b, 1, 2);
+  TorchTensor scales_a_t = torch::stable::transpose(scales_a, 0, 1);
+  TorchTensor scales_b_t = torch::stable::transpose(scales_b, 1, 2);
 
   if (a.size(0) <= 2048 && a.size(1) >= 2048) {
     run_get_group_gemm_starts<MmaConfig1::LayoutSFA, MmaConfig1::LayoutSFB, MmaConfig1::ScaleConfig>(
@@ -447,7 +405,7 @@ void sm100_fp8_blockwise_group_mm_dispatch_shape(
         problem_sizes_transpose,
         expert_offsets,
         workspace);
-    output = SGL_TRANSPOSE(output_t, 0, 1);
+    output = torch::stable::transpose(output_t, 0, 1);
   } else if (a.size(0) > 2048 && a.size(1) >= 2048) {
     run_get_group_gemm_starts<MmaConfig2::LayoutSFA, MmaConfig2::LayoutSFB, MmaConfig2::ScaleConfig>(
         expert_offsets,
@@ -572,15 +530,16 @@ void sm90_fp8_blockwise_group_mm_dispatch_shape(
   };
 
   int num_experts = (int)expert_offsets.size(0);
-  TorchTensor problem_sizes_transpose = SGL_NEW_EMPTY_INT64(a, num_experts * 3);
-  TorchTensor output_t = SGL_TRANSPOSE(output, 0, 1);
-  TorchTensor a_t = SGL_TRANSPOSE(a, 0, 1);
-  TorchTensor b_t = SGL_TRANSPOSE(b, 1, 2);
-  TorchTensor scales_a_t = SGL_TRANSPOSE(scales_a, 0, 1);
-  TorchTensor scales_b_t = SGL_TRANSPOSE(scales_b, 1, 2);
+  TorchTensor problem_sizes_transpose =
+      sgl_kernel::moe::stable::empty_contiguous_like(a, num_experts * 3, ScalarType::Long);
+  TorchTensor output_t = torch::stable::transpose(output, 0, 1);
+  TorchTensor a_t = torch::stable::transpose(a, 0, 1);
+  TorchTensor b_t = torch::stable::transpose(b, 1, 2);
+  TorchTensor scales_a_t = torch::stable::transpose(scales_a, 0, 1);
+  TorchTensor scales_b_t = torch::stable::transpose(scales_b, 1, 2);
 
   const std::string H20_device_type_str("NVIDIA H20");
-  bool is_h20_device = std::string(SGL_CURRENT_DEVICE_PROPERTIES()->name) == H20_device_type_str;
+  bool is_h20_device = std::string(sgl_kernel::stable::get_cached_device_properties().name) == H20_device_type_str;
 
   if (a.size(0) <= 2048) {
     run_get_group_gemm_starts<MmaConfigSmallM::LayoutSFA, MmaConfigSmallM::LayoutSFB, MmaConfigSmallM::ScaleConfig>(
@@ -614,7 +573,7 @@ void sm90_fp8_blockwise_group_mm_dispatch_shape(
         problem_sizes_transpose,
         expert_offsets,
         workspace);
-    output = SGL_TRANSPOSE(output_t, 0, 1);
+    output = torch::stable::transpose(output_t, 0, 1);
   } else {
     if (is_h20_device && a.size(1) > 128) {
       // For H20 with K > 128, use Pingpong Schedule
@@ -741,45 +700,45 @@ void fp8_blockwise_scaled_grouped_mm(
     const TorchTensor& problem_sizes,
     const TorchTensor& expert_offsets,
     const TorchTensor& workspace) {
-  SGL_CHECK(problem_sizes.dim() == 2, "problem_sizes must be 2D tensor");
-  SGL_CHECK(problem_sizes.size(1) == 3, "problem_sizes must have shape (num_experts, 3)");
-  SGL_CHECK(
+  STD_TORCH_CHECK(problem_sizes.dim() == 2, "problem_sizes must be 2D tensor");
+  STD_TORCH_CHECK(problem_sizes.size(1) == 3, "problem_sizes must have shape (num_experts, 3)");
+  STD_TORCH_CHECK(
       problem_sizes.size(0) == expert_offsets.size(0), "Number of experts in problem_sizes must match expert_offsets");
-  SGL_CHECK(problem_sizes.scalar_type() == ScalarType::Int, "problem_sizes must be int32");
-  SGL_CHECK(a.scalar_type() == ScalarType::Float8_e4m3fn, "a must be kFloat8_e4m3fn");
-  SGL_CHECK(b.scalar_type() == ScalarType::Float8_e4m3fn, "b must be kFloat8_e4m3fn");
-  SGL_CHECK(
+  STD_TORCH_CHECK(problem_sizes.scalar_type() == ScalarType::Int, "problem_sizes must be int32");
+  STD_TORCH_CHECK(a.scalar_type() == ScalarType::Float8_e4m3fn, "a must be kFloat8_e4m3fn");
+  STD_TORCH_CHECK(b.scalar_type() == ScalarType::Float8_e4m3fn, "b must be kFloat8_e4m3fn");
+  STD_TORCH_CHECK(
       output.scalar_type() == ScalarType::BFloat16 || output.scalar_type() == ScalarType::Half,
       "output must be bfloat16 or half");
-  SGL_CHECK(scales_a.scalar_type() == ScalarType::Float, "scales_a must be float32");
-  SGL_CHECK(scales_b.scalar_type() == ScalarType::Float, "scales_b must be float32");
-  SGL_CHECK(stride_a.scalar_type() == ScalarType::Long, "stride_a must be int64");
-  SGL_CHECK(stride_b.scalar_type() == ScalarType::Long, "stride_b must be int64");
-  SGL_CHECK(stride_c.scalar_type() == ScalarType::Long, "stride_c must be int64");
-  SGL_CHECK(layout_sfa.scalar_type() == ScalarType::Int, "layout_sfa must be int32");
-  SGL_CHECK(layout_sfb.scalar_type() == ScalarType::Int, "layout_sfb must be int32");
-  SGL_CHECK(expert_offsets.scalar_type() == ScalarType::Int, "expert_offsets must be int32");
+  STD_TORCH_CHECK(scales_a.scalar_type() == ScalarType::Float, "scales_a must be float32");
+  STD_TORCH_CHECK(scales_b.scalar_type() == ScalarType::Float, "scales_b must be float32");
+  STD_TORCH_CHECK(stride_a.scalar_type() == ScalarType::Long, "stride_a must be int64");
+  STD_TORCH_CHECK(stride_b.scalar_type() == ScalarType::Long, "stride_b must be int64");
+  STD_TORCH_CHECK(stride_c.scalar_type() == ScalarType::Long, "stride_c must be int64");
+  STD_TORCH_CHECK(layout_sfa.scalar_type() == ScalarType::Int, "layout_sfa must be int32");
+  STD_TORCH_CHECK(layout_sfb.scalar_type() == ScalarType::Int, "layout_sfb must be int32");
+  STD_TORCH_CHECK(expert_offsets.scalar_type() == ScalarType::Int, "expert_offsets must be int32");
 
-  SGL_CHECK(output.dim() == 2, "output must be 2D tensor");
-  SGL_CHECK(a.dim() == 2, "a must be 2D tensor");
-  SGL_CHECK(b.dim() == 3, "b must be 3D tensor");
-  SGL_CHECK(scales_a.dim() == 2, "scales_a must be 2D tensor");
-  SGL_CHECK(scales_b.dim() == 3, "scales_b must be 3D tensor");
-  SGL_CHECK(stride_a.dim() == 1, "stride_a must be 1D tensor");
-  SGL_CHECK(stride_b.dim() == 1, "stride_b must be 1D tensor");
-  SGL_CHECK(stride_c.dim() == 1, "stride_c must be 1D tensor");
-  SGL_CHECK(layout_sfa.dim() == 2, "layout_sfa must be 1D tensor");
-  SGL_CHECK(layout_sfb.dim() == 2, "layout_sfb must be 1D tensor");
-  SGL_CHECK(a_ptrs.dim() == 1, "a_ptrs must be 1D tensor");
-  SGL_CHECK(b_ptrs.dim() == 1, "b_ptrs must be 1D tensor");
-  SGL_CHECK(out_ptrs.dim() == 1, "out_ptrs must be 1D tensor");
-  SGL_CHECK(a_scales_ptrs.dim() == 1, "a_scales_ptrs must be 1D tensor");
-  SGL_CHECK(b_scales_ptrs.dim() == 1, "b_scales_ptrs must be 1D tensor");
-  SGL_CHECK(expert_offsets.dim() == 1, "expert_offsets must be 1D tensor");
-  SGL_CHECK(workspace.dim() == 1, "workspace must be 1D tensor");
+  STD_TORCH_CHECK(output.dim() == 2, "output must be 2D tensor");
+  STD_TORCH_CHECK(a.dim() == 2, "a must be 2D tensor");
+  STD_TORCH_CHECK(b.dim() == 3, "b must be 3D tensor");
+  STD_TORCH_CHECK(scales_a.dim() == 2, "scales_a must be 2D tensor");
+  STD_TORCH_CHECK(scales_b.dim() == 3, "scales_b must be 3D tensor");
+  STD_TORCH_CHECK(stride_a.dim() == 1, "stride_a must be 1D tensor");
+  STD_TORCH_CHECK(stride_b.dim() == 1, "stride_b must be 1D tensor");
+  STD_TORCH_CHECK(stride_c.dim() == 1, "stride_c must be 1D tensor");
+  STD_TORCH_CHECK(layout_sfa.dim() == 2, "layout_sfa must be 1D tensor");
+  STD_TORCH_CHECK(layout_sfb.dim() == 2, "layout_sfb must be 1D tensor");
+  STD_TORCH_CHECK(a_ptrs.dim() == 1, "a_ptrs must be 1D tensor");
+  STD_TORCH_CHECK(b_ptrs.dim() == 1, "b_ptrs must be 1D tensor");
+  STD_TORCH_CHECK(out_ptrs.dim() == 1, "out_ptrs must be 1D tensor");
+  STD_TORCH_CHECK(a_scales_ptrs.dim() == 1, "a_scales_ptrs must be 1D tensor");
+  STD_TORCH_CHECK(b_scales_ptrs.dim() == 1, "b_scales_ptrs must be 1D tensor");
+  STD_TORCH_CHECK(expert_offsets.dim() == 1, "expert_offsets must be 1D tensor");
+  STD_TORCH_CHECK(workspace.dim() == 1, "workspace must be 1D tensor");
 
   bool can_implement = false;
-  auto sm_version = SGL_GET_SM_VERSION();
+  auto sm_version = get_current_sm_version();
 
 #if defined(CUTLASS_ARCH_MMA_SM100A_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
 #if defined CUDA_VERSION && CUDA_VERSION >= 12080
@@ -883,20 +842,13 @@ void fp8_blockwise_scaled_grouped_mm(
     can_implement = true;
   }
 #endif
-  SGL_CHECK_NOT_IMPLEMENTED(
-      can_implement, "No implemented fp8_blockwise_scaled_grouped_mm for current compute capability: ", sm_version);
+  STD_TORCH_CHECK(
+      can_implement,
+      "NotImplementedError: ",
+      "No implemented fp8_blockwise_scaled_grouped_mm for current compute capability: ",
+      sm_version);
 }
 
-#undef SGL_CHECK
 #undef SGL_CHECK_NO_MSG
 #undef SGL_CHECK_NO_MSG_TEXT
-#undef SGL_CHECK_NOT_IMPLEMENTED
 #undef SGL_CONST_RAW_PTR
-#undef SGL_MUTABLE_RAW_PTR
-#undef SGL_CURRENT_DEVICE_INDEX
-#undef SGL_CURRENT_DEVICE_PROPERTIES
-#undef SGL_DEVICE_GUARD
-#undef SGL_TENSOR_CUDA_STREAM
-#undef SGL_NEW_EMPTY_INT64
-#undef SGL_TRANSPOSE
-#undef SGL_GET_SM_VERSION

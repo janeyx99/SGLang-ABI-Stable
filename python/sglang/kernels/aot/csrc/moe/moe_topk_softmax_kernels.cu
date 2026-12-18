@@ -16,58 +16,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifdef TORCH_TARGET_VERSION
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <torch/csrc/stable/accelerator.h>
-#include <torch/csrc/stable/tensor.h>
-#include <torch/headeronly/core/ScalarType.h>
-#include <torch/headeronly/util/BFloat16.h>
-#include <torch/headeronly/util/Exception.h>
-#include <torch/headeronly/util/Half.h>
-
-#include <optional>
-
-#include "moe/moe_ops.h"
-#include "moe/moe_stable_utils.h"
-#undef SGL_CONST_DATA_PTR
-#undef SGL_MUTABLE_DATA_PTR
-#include "sgl_kernel_cuda_stream.h"
-
-using Tensor = torch::stable::Tensor;
-using ScalarType = torch::headeronly::ScalarType;
-using DeviceGuard = torch::stable::accelerator::DeviceGuard;
-using HalfType = torch::headeronly::Half;
-using BFloat16Type = torch::headeronly::BFloat16;
-
-#define SGL_CHECK(...) STD_TORCH_CHECK(__VA_ARGS__)
-#define SGL_CURRENT_CUDA_STREAM() sgl_kernel::stable::get_current_cuda_stream()
-#define SGL_OPTIONAL_TENSOR_ARG const std::optional<Tensor>& correction_bias
-#define SGL_CONST_DATA_PTR(tensor, type) tensor.const_data_ptr<type>()
-#define SGL_MUTABLE_DATA_PTR(tensor, type) tensor.mutable_data_ptr<type>()
-#define WARP_SIZE 32
-#define SGLANG_SHFL_XOR_SYNC_WIDTH(mask, var, lane_mask, width) __shfl_xor_sync((mask), (var), (lane_mask), (width))
-#else
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/all.h>
-
-#include "utils.h"
-
-using Tensor = torch::Tensor;
-using ScalarType = at::ScalarType;
-using HalfType = at::Half;
-using BFloat16Type = at::BFloat16;
-
-#define SGL_CHECK(...) TORCH_CHECK(__VA_ARGS__)
-#define SGL_CURRENT_CUDA_STREAM() at::cuda::getCurrentCUDAStream()
-#define SGL_OPTIONAL_TENSOR_ARG const c10::optional<Tensor>& correction_bias
-#define SGL_CONST_DATA_PTR(tensor, type) tensor.data_ptr<type>()
-#define SGL_MUTABLE_DATA_PTR(tensor, type) tensor.data_ptr<type>()
-#endif
-
 #include <cfloat>
 #include <type_traits>
 
@@ -81,6 +29,11 @@ using BFloat16Type = at::BFloat16;
 #include <hipcub/hipcub.hpp>
 #include <hipcub/util_type.hpp>
 #endif
+
+#include "moe/moe_ops.h"
+#include "moe/moe_topk.h"
+#include "sgl_kernel_stream.h"
+#include "sgl_kernel_warp.h"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -749,7 +702,7 @@ void topkGatingSoftmaxKernelLauncher(
       LAUNCH_SOFTMAX(T, 512, WARPS_PER_TB);
       break;
     default: {
-      SGL_CHECK(
+      SGL_TORCH_CHECK(
           softmax_workspace != nullptr,
           "softmax_workspace must be provided for num_experts that are not a power of 2.");
       static constexpr int TPB = 256;
@@ -769,35 +722,13 @@ void topkGatingSoftmaxKernelLauncher(
 }
 
 void topk_softmax(
-    Tensor& topk_weights,   // [num_tokens, topk]
-    Tensor& topk_indices,   // [num_tokens, topk]
-    Tensor& gating_output,  // [num_tokens, num_experts]
+    SglTensor& topk_weights,   // [num_tokens, topk]
+    SglTensor& topk_indices,   // [num_tokens, topk]
+    SglTensor& gating_output,  // [num_tokens, num_experts]
     const bool renormalize,
     const double moe_softcapping,
-    SGL_OPTIONAL_TENSOR_ARG) {
-  // Check data type
-  SGL_CHECK(
-      gating_output.scalar_type() == ScalarType::Float || gating_output.scalar_type() == ScalarType::Half ||
-          gating_output.scalar_type() == ScalarType::BFloat16,
-      "gating_output must be float32, float16, or bfloat16");
-
-  // Check dimensions
-  SGL_CHECK(gating_output.dim() == 2, "gating_output must be 2D tensor [num_tokens, num_experts]");
-  SGL_CHECK(topk_weights.dim() == 2, "topk_weights must be 2D tensor [num_tokens, topk]");
-  SGL_CHECK(topk_indices.dim() == 2, "topk_indices must be 2D tensor [num_tokens, topk]");
-
-  // Check shapes
-  SGL_CHECK(
-      gating_output.size(0) == topk_weights.size(0),
-      "First dimension of topk_weights must match num_tokens in gating_output");
-  SGL_CHECK(
-      gating_output.size(0) == topk_indices.size(0),
-      "First dimension of topk_indices must match num_tokens in gating_output");
-  SGL_CHECK(
-      topk_weights.size(-1) == topk_indices.size(-1),
-      "Second dimension of topk_indices must match topk in topk_weights");
-  SGL_CHECK(topk_weights.size(-1) <= gating_output.size(-1), "topk must be less than or equal to num_experts");
-
+    const SglOptional<SglTensor>& correction_bias) {
+  sgl_kernel::moe::check_topk_inputs(topk_weights, topk_indices, gating_output);
   const int num_experts = static_cast<int>(gating_output.size(-1));
   const int num_tokens = static_cast<int>(gating_output.size(0));
   const int topk = static_cast<int>(topk_weights.size(-1));
@@ -807,104 +738,33 @@ void topk_softmax(
     return;
   }
 
-  SGL_CHECK(num_experts > 0, "num_experts must be greater than 0");
-  SGL_CHECK(topk > 0, "topk must be greater than 0");
+  SGL_TORCH_CHECK(num_experts > 0, "num_experts must be greater than 0");
+  SGL_TORCH_CHECK(topk > 0, "topk must be greater than 0");
 
   const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
   const bool needs_workspace = !is_pow_2 || num_experts > 512;
   const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
 
-#ifdef TORCH_TARGET_VERSION
-  SGL_CHECK(gating_output.is_cuda(), "CUDAGuardImpl initialized with non-CUDA DeviceType: cpu");
-  const DeviceGuard device_guard(gating_output.get_device_index());
-  const cudaStream_t stream = SGL_CURRENT_CUDA_STREAM();
-  Tensor softmax_workspace =
-      sgl_kernel::moe::stable::empty_contiguous_like(gating_output, workspace_size, ScalarType::Float);
-#else
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
-  const cudaStream_t stream = SGL_CURRENT_CUDA_STREAM();
-  Tensor softmax_workspace = torch::empty({workspace_size}, gating_output.options().dtype(ScalarType::Float));
-#endif
+  const auto device_guard = sgl_kernel::device_guard(gating_output);
+  const cudaStream_t stream = sgl_kernel::get_current_cuda_stream();
+  auto workspace = sgl_kernel::moe::topk_workspace(gating_output, workspace_size);
 
-  const ScalarType dtype = gating_output.scalar_type();
-
-  // Validate correction_bias if provided - must always be float32
-  const float* bias_ptr = nullptr;
-  if (correction_bias.has_value()) {
-    const Tensor& bias_tensor = correction_bias.value();
-    SGL_CHECK(bias_tensor.dim() == 1, "correction_bias must be 1D tensor [num_experts]");
-    SGL_CHECK(bias_tensor.size(0) == num_experts, "correction_bias size must match num_experts");
-    SGL_CHECK(
-        bias_tensor.scalar_type() == ScalarType::Float,
-        "correction_bias must be float32, got ",
-#ifdef TORCH_TARGET_VERSION
-        torch::headeronly::toString(bias_tensor.scalar_type()));
-#else
-        bias_tensor.scalar_type());
-#endif
-    bias_ptr = SGL_CONST_DATA_PTR(bias_tensor, float);
-  }
-
-  // Cast moe_softcapping from double to float for CUDA kernels
-  const float moe_softcapping_f = static_cast<float>(moe_softcapping);
-
-  if (dtype == ScalarType::Float) {
-    topkGatingSoftmaxKernelLauncher<float>(
-        SGL_CONST_DATA_PTR(gating_output, float),
-        SGL_MUTABLE_DATA_PTR(topk_weights, float),
-        SGL_MUTABLE_DATA_PTR(topk_indices, int),
-        SGL_MUTABLE_DATA_PTR(softmax_workspace, float),
-        num_tokens,
-        num_experts,
-        topk,
-        renormalize,
-        moe_softcapping_f,
-        bias_ptr,
-        stream);
-  } else if (dtype == ScalarType::Half) {
-    topkGatingSoftmaxKernelLauncher<__half>(
-        reinterpret_cast<const __half*>(SGL_CONST_DATA_PTR(gating_output, HalfType)),
-        SGL_MUTABLE_DATA_PTR(topk_weights, float),
-        SGL_MUTABLE_DATA_PTR(topk_indices, int),
-        SGL_MUTABLE_DATA_PTR(softmax_workspace, float),
-        num_tokens,
-        num_experts,
-        topk,
-        renormalize,
-        moe_softcapping_f,
-        bias_ptr,
-        stream);
-  } else if (dtype == ScalarType::BFloat16) {
-    topkGatingSoftmaxKernelLauncher<__nv_bfloat16>(
-        reinterpret_cast<const __nv_bfloat16*>(SGL_CONST_DATA_PTR(gating_output, BFloat16Type)),
-        SGL_MUTABLE_DATA_PTR(topk_weights, float),
-        SGL_MUTABLE_DATA_PTR(topk_indices, int),
-        SGL_MUTABLE_DATA_PTR(softmax_workspace, float),
-        num_tokens,
-        num_experts,
-        topk,
-        renormalize,
-        moe_softcapping_f,
-        bias_ptr,
-        stream);
-  } else {
-#ifdef TORCH_TARGET_VERSION
-    SGL_CHECK(false, "Unsupported gating_output dtype: ", torch::headeronly::toString(dtype));
-#else
-    SGL_CHECK(false, "Unsupported gating_output dtype: ", dtype);
-#endif
-  }
+  sgl_kernel::moe::dispatch_topk(
+      gating_output, num_experts, correction_bias, [&](const auto* gating, const float* bias_ptr) {
+        topkGatingSoftmaxKernelLauncher(
+            gating,
+            topk_weights.mutable_data_ptr<float>(),
+            topk_indices.mutable_data_ptr<int>(),
+            workspace.mutable_data_ptr<float>(),
+            num_tokens,
+            num_experts,
+            topk,
+            renormalize,
+            static_cast<float>(moe_softcapping),
+            bias_ptr,
+            stream);
+      });
 
   auto launch_error = cudaGetLastError();
-  SGL_CHECK(launch_error == cudaSuccess, "topk_softmax launch error: ", cudaGetErrorString(launch_error));
+  SGL_TORCH_CHECK(launch_error == cudaSuccess, "topk_softmax launch error: ", cudaGetErrorString(launch_error));
 }
-
-#ifdef TORCH_TARGET_VERSION
-#undef WARP_SIZE
-#undef SGLANG_SHFL_XOR_SYNC_WIDTH
-#endif
-#undef SGL_CHECK
-#undef SGL_CURRENT_CUDA_STREAM
-#undef SGL_OPTIONAL_TENSOR_ARG
-#undef SGL_CONST_DATA_PTR
-#undef SGL_MUTABLE_DATA_PTR

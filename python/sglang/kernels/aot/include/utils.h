@@ -19,6 +19,8 @@ limitations under the License.
 #include <cuda_runtime.h>
 #include <torch/all.h>
 
+#include "sgl_kernel_warp.h"
+
 #ifdef USE_ROCM
 #include <hip/hip_runtime.h>
 #endif
@@ -294,15 +296,6 @@ inline bool getEnvEnablePDL() {
   return enablePDL;
 }
 
-// SGLANG_SHFL_XOR_* adapted from https://github.com/vllm-project/vllm/blob/v0.7.3/csrc/cuda_compat.h#L19-L28
-#ifndef USE_ROCM
-#define SGLANG_SHFL_XOR_SYNC(mask, var, lane_mask) __shfl_xor_sync((mask), (var), (lane_mask))
-#define SGLANG_SHFL_XOR_SYNC_WIDTH(mask, var, lane_mask, width) __shfl_xor_sync((mask), (var), (lane_mask), (width))
-#else
-#define SGLANG_SHFL_XOR_SYNC(mask, var, lane_mask) __shfl_xor((var), (lane_mask))
-#define SGLANG_SHFL_XOR_SYNC_WIDTH(mask, var, lane_mask, width) __shfl_xor((var), (lane_mask), (width))
-#endif
-
 #define DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(pytorch_dtype, c_type, ...)           \
   [&]() -> bool {                                                                        \
     switch (pytorch_dtype) {                                                             \
@@ -338,16 +331,6 @@ inline bool getEnvEnablePDL() {
 #define DISPATCH_FLOAT_TYPES(TYPE, NAME, ...) AT_DISPATCH_SWITCH(TYPE, NAME, DISPATCH_CASE_FLOAT_TYPES(__VA_ARGS__))
 
 #define CEILDIV(x, y) (((x) + (y) - 1) / (y))
-
-#ifndef USE_ROCM
-#define WARP_SIZE 32
-#else
-#if defined(__GFX9__) || !defined(__HIP_DEVICE_COMPILE__)
-#define WARP_SIZE 64
-#else
-#define WARP_SIZE 32
-#endif
-#endif
 
 #ifdef USE_ROCM
 
@@ -388,8 +371,6 @@ C10_HOST_DEVICE constexpr auto FP8_E4M3_MAX = std::numeric_limits<FP8_TYPE>::max
 #endif  // HIP_FP8_TYPE_E4M3
 #endif  // HIP_FP8_TYPE_FNUZ
 #endif  // USE_ROCM
-
-#define FULL_MASK 0xffffffff
 
 __device__ __forceinline__ float atomicMaxFloat(float* addr, float value) {
 #ifndef USE_ROCM
@@ -458,12 +439,3 @@ inline uint32_t next_pow2(uint32_t x) noexcept {
   if (x <= 1) return 1;
   return 1u << (32 - __builtin_clz(x - 1));
 }
-
-/*
- * LDG Support
- */
-#ifndef USE_ROCM
-#define SGLANG_LDG(arg) __ldg(arg)
-#else
-#define SGLANG_LDG(arg) *(arg)
-#endif

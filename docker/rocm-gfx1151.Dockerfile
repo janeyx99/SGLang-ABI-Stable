@@ -82,7 +82,7 @@ RUN cd /sgl-workspace/sglang \
     && rm -f python/pyproject.toml \
     && mv python/pyproject_other.toml python/pyproject.toml
 
-# One problem in setup_rocm.py for this target, plus one in include/utils.h:
+# One problem in setup_rocm.py for this target, plus one in include/sgl_kernel_warp.h:
 # the arch gate sys.exit(1)s outside {gfx942, gfx950, gfx1250}, and WARP_SIZE
 # resolves to 64 on the host pass but 32 on the device pass for a wave32 part,
 # which mismatches the MoE TopK launch bounds. Current main already limits

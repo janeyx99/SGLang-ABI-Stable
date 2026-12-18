@@ -3,30 +3,14 @@
 // and https://github.com/Dao-AILab/causal-conv1d/blob/main/csrc/causal_conv1d_update.cu
 #include "mamba/causal_conv1d_ops.h"
 
+#include "sgl_kernel_stream.h"
+
+using Half = SglHalf;
+using BFloat16 = SglBFloat16;
 #ifdef TORCH_TARGET_VERSION
-#include <cuda_runtime.h>
-#include <torch/csrc/stable/accelerator.h>
-#include <torch/csrc/stable/macros.h>
-#include <torch/headeronly/util/BFloat16.h>
-#include <torch/headeronly/util/Half.h>
-
-#include "sgl_kernel_cuda_stream.h"
-
-using torch::headeronly::BFloat16;
-using torch::headeronly::Half;
 using Shape = torch::headeronly::IntHeaderOnlyArrayRef;
-#define SGL_CUDA_CHECK STD_CUDA_CHECK
-#define SGL_CUDA_KERNEL_LAUNCH_CHECK STD_CUDA_KERNEL_LAUNCH_CHECK
 #else
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
-
-using at::BFloat16;
-using at::Half;
 using Shape = at::IntArrayRef;
-#define SGL_CUDA_CHECK C10_CUDA_CHECK
-#define SGL_CUDA_KERNEL_LAUNCH_CHECK C10_CUDA_KERNEL_LAUNCH_CHECK
 #endif
 
 #include "causal_conv1d.h"
@@ -245,13 +229,8 @@ void causal_conv1d_fwd(const Tensor &x, const Tensor &weight,
     }
 
     // Otherwise the kernel will be launched from cuda:0 device
-#ifdef TORCH_TARGET_VERSION
-    torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
-    auto stream = sgl_kernel::stable::get_current_cuda_stream(x.get_device_index());
-#else
-    at::cuda::CUDAGuard device_guard{x.device()};
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
-#endif
+    const auto guard = sgl_kernel::device_guard(x);
+    auto stream = sgl_kernel::get_current_cuda_stream();
     DISPATCH_WTYPE_ITYPE_FLOAT_AND_HALF_AND_BF16(x.scalar_type(), "causal_conv1d_fwd", [&] {
             causal_conv1d_fwd_cuda<input_t, weight_t>(params, stream);
     });
@@ -352,13 +331,8 @@ void causal_conv1d_update(const Tensor &x,
     }
 
     // Otherwise the kernel will be launched from cuda:0 device
-#ifdef TORCH_TARGET_VERSION
-    torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
-    auto stream = sgl_kernel::stable::get_current_cuda_stream(x.get_device_index());
-#else
-    at::cuda::CUDAGuard device_guard{x.device()};
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
-#endif
+    const auto guard = sgl_kernel::device_guard(x);
+    auto stream = sgl_kernel::get_current_cuda_stream();
     DISPATCH_WTYPE_ITYPE_FLOAT_AND_HALF_AND_BF16(x.scalar_type(), "causal_conv1d_update", [&] {
             causal_conv1d_update_cuda<input_t, weight_t>(params, stream);
     });
@@ -747,5 +721,3 @@ template void causal_conv1d_update_cuda<BFloat16, BFloat16>(ConvParamsBase &para
 #undef DISPATCH_WTYPE_ITYPE_FLOAT_AND_HALF_AND_BF16
 #undef SGL_TORCH_CHECK_NO_MSG_TEXT
 #undef SGL_TORCH_CHECK_NO_MSG
-#undef SGL_CUDA_CHECK
-#undef SGL_CUDA_KERNEL_LAUNCH_CHECK

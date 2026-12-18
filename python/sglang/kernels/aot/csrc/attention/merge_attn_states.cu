@@ -1,3 +1,7 @@
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -5,34 +9,7 @@
 #include <optional>
 
 #include "attention/attention_ops.h"
-
-#ifdef TORCH_TARGET_VERSION
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <torch/csrc/stable/accelerator.h>
-#include <torch/headeronly/util/Exception.h>
-
-#include "sgl_kernel_cuda_stream.h"
-#else
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
-
-#include "pytorch_extension_utils.h"
-#endif
-
-namespace {
-
-inline cudaStream_t GetCurrentCUDAStream(const SglTensor& tensor) {
-#ifdef TORCH_TARGET_VERSION
-  return sgl_kernel::stable::get_current_cuda_stream(tensor.get_device_index());
-#else
-  return at::cuda::getCurrentCUDAStream();
-#endif
-}
-
-}  // namespace
+#include "sgl_kernel_stream.h"
 
 // Helper functions to convert between different data types
 // (float, half, bfloat16) for the merge attention states kernel.
@@ -133,31 +110,15 @@ __global__ void merge_attn_states_kernel(
   }
 }
 
-// The following macro is used to dispatch the conversion function based on
-// the output data type. The FN is a macro that calls a function with
-// template<typename scalar_t>.
-#define DISPATCH_BY_SCALAR_DTYPE(scalar_dtype, fn)                          \
-  {                                                                         \
-    if (scalar_dtype == SglScalarType::Float) {                             \
-      fn(float);                                                            \
-    } else if (scalar_dtype == SglScalarType::Half) {                       \
-      fn(half);                                                             \
-    } else if (scalar_dtype == SglScalarType::BFloat16) {                   \
-      fn(__nv_bfloat16);                                                    \
-    } else {                                                                \
-      SGL_TORCH_CHECK(false, "Unsupported data type of O: ", scalar_dtype); \
-    }                                                                       \
-  }
-
 #define LAUNCH_MERGE_ATTN_STATES(scalar_t, NUM_THREADS)                          \
   {                                                                              \
     merge_attn_states_kernel<scalar_t, NUM_THREADS><<<grid, block, 0, stream>>>( \
-        reinterpret_cast<scalar_t*>(SGL_MUTABLE_DATA_PTR(output)),               \
-        reinterpret_cast<float*>(SGL_MUTABLE_DATA_PTR(output_lse)),              \
-        reinterpret_cast<const scalar_t*>(SGL_CONST_DATA_PTR(prefix_output)),    \
-        reinterpret_cast<const float*>(SGL_CONST_DATA_PTR(prefix_lse)),          \
-        reinterpret_cast<const scalar_t*>(SGL_CONST_DATA_PTR(suffix_output)),    \
-        reinterpret_cast<const float*>(SGL_CONST_DATA_PTR(suffix_lse)),          \
+        reinterpret_cast<scalar_t*>(output.mutable_data_ptr()),                  \
+        reinterpret_cast<float*>(output_lse.mutable_data_ptr()),                 \
+        reinterpret_cast<const scalar_t*>(prefix_output.const_data_ptr()),       \
+        reinterpret_cast<const float*>(prefix_lse.const_data_ptr()),             \
+        reinterpret_cast<const scalar_t*>(suffix_output.const_data_ptr()),       \
+        reinterpret_cast<const float*>(suffix_lse.const_data_ptr()),             \
         num_tokens,                                                              \
         num_heads,                                                               \
         head_size);                                                              \
@@ -201,20 +162,11 @@ void merge_attn_states_launcher(
   dim3 block(NUM_THREADS);
   dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
 
-#ifdef TORCH_TARGET_VERSION
-  const torch::stable::accelerator::DeviceGuard device_guard(prefix_output.get_device_index());
-#else
-  const c10::cuda::OptionalCUDAGuard device_guard(prefix_output.device());
-#endif
-  auto stream = GetCurrentCUDAStream(prefix_output);
+  const auto guard = sgl_kernel::device_guard(prefix_output);
+  auto stream = sgl_kernel::get_current_cuda_stream();
 
   LAUNCH_MERGE_ATTN_STATES(scalar_t, NUM_THREADS);
-#ifdef TORCH_TARGET_VERSION
-  const auto err = cudaGetLastError();
-  STD_TORCH_CHECK(err == cudaSuccess, "CUDA error: ", cudaGetErrorString(err));
-#else
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-#endif
+  SGL_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #define CALL_MERGE_ATTN_STATES_LAUNCHER(scalar_t)                                 \
@@ -232,7 +184,7 @@ void merge_state_v2(
     SGL_TORCH_CHECK(a.dim() == b.dim(), lhs, ".dim() != ", rhs, ".dim()");
     const auto a_sizes = a.sizes();
     const auto b_sizes = b.sizes();
-    for (int64_t i = 0; i < a.dim(); ++i) {
+    for (size_t i = 0; i < a_sizes.size(); ++i) {
       SGL_TORCH_CHECK(a_sizes[i] == b_sizes[i], lhs, ".size(", i, ") != ", rhs, ".size(", i, ")");
     }
   };
@@ -270,7 +222,6 @@ void merge_state_v2(
   SGL_TORCH_CHECK(reinterpret_cast<uintptr_t>(v_a.const_data_ptr()) % 16 == 0, "v_a must be 16-byte aligned");
   SGL_TORCH_CHECK(reinterpret_cast<uintptr_t>(v_b.const_data_ptr()) % 16 == 0, "v_b must be 16-byte aligned");
   SGL_TORCH_CHECK(reinterpret_cast<uintptr_t>(v_merged.const_data_ptr()) % 16 == 0, "v_merged must be 16-byte aligned");
-#ifdef TORCH_TARGET_VERSION
   const auto output_scalar_type = v_merged.scalar_type();
   if (output_scalar_type == SglScalarType::Float) {
     CALL_MERGE_ATTN_STATES_LAUNCHER(float);
@@ -279,6 +230,7 @@ void merge_state_v2(
   } else if (output_scalar_type == SglScalarType::BFloat16) {
     CALL_MERGE_ATTN_STATES_LAUNCHER(__nv_bfloat16);
   } else {
+#ifdef TORCH_TARGET_VERSION
     const char* output_type_name = torch::headeronly::toString(output_scalar_type);
     switch (output_scalar_type) {
       case SglScalarType::Byte:
@@ -312,8 +264,8 @@ void merge_state_v2(
         break;
     }
     STD_TORCH_CHECK(false, "Unsupported data type of O: ", output_type_name);
-  }
 #else
-  DISPATCH_BY_SCALAR_DTYPE(v_merged.dtype(), CALL_MERGE_ATTN_STATES_LAUNCHER);
+    TORCH_CHECK(false, "Unsupported data type of O: ", v_merged.dtype());
 #endif
+  }
 }

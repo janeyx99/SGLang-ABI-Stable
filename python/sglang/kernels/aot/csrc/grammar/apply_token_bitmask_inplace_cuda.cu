@@ -30,52 +30,10 @@
 
 #include "grammar/apply_token_bitmask_inplace_cuda.h"
 
-#ifdef TORCH_TARGET_VERSION
+#include "sgl_kernel_stream.h"
+#ifndef USE_ROCM
 #include <cuda.h>
-#include <torch/headeronly/core/ScalarType.h>
-#include <torch/headeronly/util/BFloat16.h>
-#include <torch/headeronly/util/Half.h>
-
-#include "sgl_kernel_cuda_stream.h"
-
-using SglBFloat16 = torch::headeronly::BFloat16;
-using SglHalf = torch::headeronly::Half;
-using SglScalarType = torch::headeronly::ScalarType;
-#else
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-
-using SglBFloat16 = at::BFloat16;
-using SglHalf = at::Half;
-using SglScalarType = at::ScalarType;
 #endif
-
-template <typename T>
-T* MutableDataPtr(const SglTensor& tensor) {
-#ifdef TORCH_TARGET_VERSION
-  return tensor.mutable_data_ptr<T>();
-#else
-  return tensor.data_ptr<T>();
-#endif
-}
-
-template <typename T>
-const T* ConstDataPtr(const SglTensor& tensor) {
-#ifdef TORCH_TARGET_VERSION
-  return tensor.const_data_ptr<T>();
-#else
-  return tensor.data_ptr<T>();
-#endif
-}
-
-inline cudaStream_t GetCurrentCUDAStream() {
-#ifdef TORCH_TARGET_VERSION
-  return sgl_kernel::stable::get_current_cuda_stream();
-#else
-  return at::cuda::getCurrentCUDAStream().stream();
-#endif
-}
-
 
 #if !defined(USE_ROCM) && (!defined(CUDA_VERSION) || CUDA_VERSION < 12040)
 void ApplyTokenBitmaskInplace(SglTensor logits, SglTensor bitmask, SglOptional<SglTensor> indices = {}) {
@@ -200,7 +158,7 @@ void ApplyTokenBitmaskInplaceDispatchToBitsPerThread(
   const int32_t num_bits_per_thread = CeilDiv(vocab_size, THREADS_PER_THREAD_BLOCK * num_blocks_per_row);
 
   const dim3 block(THREADS_PER_THREAD_BLOCK);
-  cudaStream_t stream = GetCurrentCUDAStream();
+  cudaStream_t stream = sgl_kernel::get_current_cuda_stream();
 
   if (num_bits_per_thread <= 4 && kAlignment <= 4) {
     const dim3 grid(CeilDiv(vocab_size, THREADS_PER_THREAD_BLOCK * 4), num_rows);
@@ -274,7 +232,7 @@ void ApplyTokenBitmaskInplace(SglTensor logits, SglTensor bitmask, SglOptional<S
     SGL_TORCH_CHECK(indices->dim() == 1, "indices must be a 1D tensor.");
     SGL_TORCH_CHECK(indices->scalar_type() == SglScalarType::Int, "indices must be of type int32.");
     num_rows = indices->size(0);
-    indices_ptr = ConstDataPtr<int32_t>(*indices);
+    indices_ptr = indices->const_data_ptr<int32_t>();
   } else {
     SGL_TORCH_CHECK(logits_shape.first == bitmask_shape.first, "logits and bitmask must have the same batch size.");
   }
@@ -282,8 +240,8 @@ void ApplyTokenBitmaskInplace(SglTensor logits, SglTensor bitmask, SglOptional<S
   switch (logits.scalar_type()) {
     case SglScalarType::Float: {
       ApplyTokenBitmaskInplaceDispatchToPackedT(
-          MutableDataPtr<float>(logits),
-          ConstDataPtr<int32_t>(bitmask),
+          logits.mutable_data_ptr<float>(),
+          bitmask.const_data_ptr<int32_t>(),
           indices_ptr,
           vocab_size,
           logits_shape.second,
@@ -293,8 +251,8 @@ void ApplyTokenBitmaskInplace(SglTensor logits, SglTensor bitmask, SglOptional<S
     }
     case SglScalarType::Half: {
       ApplyTokenBitmaskInplaceDispatchToPackedT(
-          reinterpret_cast<__half*>(MutableDataPtr<SglHalf>(logits)),
-          ConstDataPtr<int32_t>(bitmask),
+          reinterpret_cast<__half*>(logits.mutable_data_ptr<SglHalf>()),
+          bitmask.const_data_ptr<int32_t>(),
           indices_ptr,
           vocab_size,
           logits_shape.second,
@@ -304,8 +262,8 @@ void ApplyTokenBitmaskInplace(SglTensor logits, SglTensor bitmask, SglOptional<S
     }
     case SglScalarType::BFloat16: {
       ApplyTokenBitmaskInplaceDispatchToPackedT(
-          reinterpret_cast<__nv_bfloat16*>(MutableDataPtr<SglBFloat16>(logits)),
-          ConstDataPtr<int32_t>(bitmask),
+          reinterpret_cast<__nv_bfloat16*>(logits.mutable_data_ptr<SglBFloat16>()),
+          bitmask.const_data_ptr<int32_t>(),
           indices_ptr,
           vocab_size,
           logits_shape.second,

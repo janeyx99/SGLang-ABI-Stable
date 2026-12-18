@@ -8,7 +8,7 @@
 #      Current main gives non-gfx942 targets a 40KB TopK dynamic-LDS budget,
 #      which already fits gfx1151's 64KB workgroup limit.
 #   2. Force a single WARP_SIZE across the host and device compiler passes.
-#      include/utils.h resolves WARP_SIZE to 64 whenever __HIP_DEVICE_COMPILE__
+#      include/sgl_kernel_warp.h resolves WARP_SIZE to 64 whenever __HIP_DEVICE_COMPILE__
 #      is undefined -- i.e. on the host pass -- and to 32 on a non-__GFX9__
 #      device pass. On CDNA both come out 64 and nothing is wrong, which is why
 #      upstream never sees this. On gfx1151 the two passes disagree, and the MoE
@@ -30,14 +30,14 @@
 set -e
 
 FILE="${1:?usage: sgl-kernel-gfx1151.sh <path to setup_rocm.py>}"
-UTILS="$(dirname "${FILE}")/include/utils.h"
+UTILS="$(dirname "${FILE}")/include/sgl_kernel_warp.h"
 
 GATE_OLD='if amdgpu_target not in ["gfx942", "gfx950", "gfx1250"]:'
 GATE_NEW='if amdgpu_target not in ["gfx942", "gfx950", "gfx1250", "gfx1151"]:'
 
 FLAGS_OLD='    f"-DSGL_TOPK_DYNAMIC_SMEM_BYTES={topk_dynamic_smem_bytes}",'
 FLAGS_NEW='    f"-DSGL_TOPK_DYNAMIC_SMEM_BYTES={topk_dynamic_smem_bytes}",
-    # gfx1151 is wave32; pin both compiler passes to it (see utils.h below).
+    # gfx1151 is wave32; pin both compiler passes to it (see sgl_kernel_warp.h below).
     *(["-DSGL_ROCM_WARP_SIZE=32"] if amdgpu_target == "gfx1151" else []),'
 
 WARP_OLD='#if defined(__GFX9__) || !defined(__HIP_DEVICE_COMPILE__)
@@ -58,7 +58,7 @@ done
 
 if ! grep -qF "${WARP_OLD}" "${UTILS}"; then
     echo "ERROR: expected WARP_SIZE block not found in ${UTILS}." >&2
-    echo "utils.h changed upstream; re-check the wave32 fix before building." >&2
+    echo "sgl_kernel_warp.h changed upstream; re-check the wave32 fix before building." >&2
     exit 1
 fi
 

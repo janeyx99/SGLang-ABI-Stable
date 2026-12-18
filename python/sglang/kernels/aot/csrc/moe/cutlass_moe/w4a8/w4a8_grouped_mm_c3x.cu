@@ -1,15 +1,10 @@
-#ifdef TORCH_TARGET_VERSION
-#include "sgl_kernel_cuda_device.h"
-#else
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#endif
 #include <cudaTypedefs.h>
 
 #include <string_view>
 #include <type_traits>
 
 #include "cutlass/cutlass.h"
+#include "sgl_kernel_cuda_device.h"
 #include "w4a8_grouped_mm_c3x.cuh"
 
 using namespace cute;
@@ -266,18 +261,11 @@ void cutlass_w4a8_moe_mm_sm90(
     SglTensor const& s_strides,
     int64_t chunk_size,
     int64_t topk) {
-#ifdef TORCH_TARGET_VERSION
   const torch::stable::accelerator::DeviceGuard device_guard(a_tensors.get_device_index());
-#else
-  const c10::cuda::CUDAGuard device_guard(a_tensors.device());
-#endif
+
   // Detect H200 devices, including names such as "NVIDIA H200 SXM".
-#ifdef TORCH_TARGET_VERSION
   const std::string_view device_name(
       sgl_kernel::stable::get_cached_device_properties(a_tensors.get_device_index()).name);
-#else
-  const std::string_view device_name(at::cuda::getCurrentDeviceProperties()->name);
-#endif
   const auto model_pos = device_name.find("H200");
   const bool is_h200 = model_pos != std::string_view::npos && (model_pos == 0 || device_name[model_pos - 1] == ' ') &&
                        (model_pos + 4 == device_name.size() || device_name[model_pos + 4] == ' ');

@@ -13,15 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "elementwise/elementwise_ops.h"
-
-#ifdef TORCH_TARGET_VERSION
-#include "sgl_kernel_cuda_stream.h"
-#else
-#include <ATen/cuda/CUDAContext.h>
-#endif
-
 #include <flashinfer/norm.cuh>
+
+#include "elementwise/elementwise_ops.h"
+#include "sgl_kernel_stream.h"
 
 using namespace flashinfer;
 
@@ -32,15 +27,9 @@ void sgl_fused_add_rmsnorm(SglTensor input, SglTensor residual, SglTensor weight
   SGL_TORCH_CHECK(residual.is_contiguous(), "residual must be contiguous");
   SGL_TORCH_CHECK(weight.is_cuda(), "weight must be a CUDA tensor");
   SGL_TORCH_CHECK(weight.is_contiguous(), "weight must be contiguous");
-#ifdef TORCH_TARGET_VERSION
-  const auto device_index = input.get_device_index();
-  const auto residual_device_index = residual.get_device_index();
-  const auto weight_device_index = weight.get_device_index();
-#else
-  const auto device_index = input.get_device();
-  const auto residual_device_index = residual.get_device();
-  const auto weight_device_index = weight.get_device();
-#endif
+  const auto device_index = sgl_kernel::device_index(input);
+  const auto residual_device_index = sgl_kernel::device_index(residual);
+  const auto weight_device_index = sgl_kernel::device_index(weight);
   SGL_TORCH_CHECK(
       residual_device_index == device_index,
       "CHECK_EQ(residual.device(), device) failed. cuda:",
@@ -76,11 +65,7 @@ void sgl_fused_add_rmsnorm(SglTensor input, SglTensor residual, SglTensor weight
   SGL_TORCH_CHECK(
       hidden_size == weight_size, "CHECK_EQ(input.size(1), weight.size(0)) failed. ", hidden_size, " vs ", weight_size);
 
-#ifdef TORCH_TARGET_VERSION
-  cudaStream_t torch_current_stream = sgl_kernel::stable::get_current_cuda_stream();
-#else
-  cudaStream_t torch_current_stream = at::cuda::getCurrentCUDAStream();
-#endif
+  cudaStream_t torch_current_stream = sgl_kernel::get_current_cuda_stream();
   // support float16, bfloat16 and float32
 #define LAUNCH_FUSED_ADD_RMSNORM(c_type)                                                                           \
   do {                                                                                                             \

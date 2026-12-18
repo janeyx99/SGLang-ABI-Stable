@@ -13,54 +13,34 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifdef TORCH_TARGET_VERSION
-#include <torch/csrc/stable/tensor.h>
-#include <torch/headeronly/core/Dispatch.h>
-#include <torch/headeronly/core/ScalarType.h>
-#include <torch/headeronly/util/Exception.h>
-
 #include <algorithm>
 
 #include "moe/moe_ops.h"
-#undef SGL_CONST_DATA_PTR
-#undef SGL_MUTABLE_DATA_PTR
-#include "sgl_kernel_cuda_stream.h"
+#include "sgl_kernel_stream.h"
+#include "sgl_kernel_warp.h"
 
-using Tensor = torch::stable::Tensor;
-using ScalarType = torch::headeronly::ScalarType;
+#ifdef TORCH_TARGET_VERSION
+#include <torch/headeronly/core/Dispatch.h>
 
 #define CEILDIV(x, y) (((x) + (y) - 1) / (y))
-#define WARP_SIZE 32
-#define SGL_DISPATCH_INTEGRAL_TYPES(TYPE, NAME, ...)                                                        \
-  THO_DISPATCH_SWITCH(                                                                                      \
-      TYPE,                                                                                                 \
-      NAME,                                                                                                 \
-      THO_DISPATCH_CASE(ScalarType::Byte, __VA_ARGS__) THO_DISPATCH_CASE(ScalarType::Char, __VA_ARGS__)     \
-          THO_DISPATCH_CASE(ScalarType::Short, __VA_ARGS__) THO_DISPATCH_CASE(ScalarType::Int, __VA_ARGS__) \
-              THO_DISPATCH_CASE(ScalarType::Long, __VA_ARGS__))
-#define SGL_CURRENT_CUDA_STREAM() sgl_kernel::stable::get_current_cuda_stream()
-#define SGL_MUTABLE_DATA_PTR(tensor, type) tensor.mutable_data_ptr<type>()
-#define SGL_READ_DATA_PTR(tensor, type) tensor.const_data_ptr<type>()
+#define SGL_DISPATCH_INTEGRAL_TYPES(TYPE, NAME, ...)                                                              \
+  THO_DISPATCH_SWITCH(                                                                                            \
+      TYPE,                                                                                                       \
+      NAME,                                                                                                       \
+      THO_DISPATCH_CASE(SglScalarType::Byte, __VA_ARGS__) THO_DISPATCH_CASE(SglScalarType::Char, __VA_ARGS__)     \
+          THO_DISPATCH_CASE(SglScalarType::Short, __VA_ARGS__) THO_DISPATCH_CASE(SglScalarType::Int, __VA_ARGS__) \
+              THO_DISPATCH_CASE(SglScalarType::Long, __VA_ARGS__))
 
 inline uint32_t next_pow2(uint32_t x) noexcept {
   if (x <= 1) return 1;
   return 1u << (32 - __builtin_clz(x - 1));
 }
 #else
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-
 #include <THC/THCAtomics.cuh>
 
 #include "utils.h"
 
-using Tensor = torch::Tensor;
-
 #define SGL_DISPATCH_INTEGRAL_TYPES(TYPE, NAME, ...) DISPATCH_INTEGRAL_TYPES(TYPE, NAME, __VA_ARGS__)
-#define SGL_CURRENT_CUDA_STREAM() at::cuda::getCurrentCUDAStream()
-#define SGL_MUTABLE_DATA_PTR(tensor, type) tensor.data_ptr<type>()
-#define SGL_READ_DATA_PTR(tensor, type) tensor.data_ptr<type>()
 #endif
 
 #define VEC_SIZE 4
@@ -406,16 +386,16 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
 }
 
 void moe_align_block_size(
-    Tensor topk_ids,
+    SglTensor topk_ids,
     int64_t num_experts,
     int64_t block_size,
-    Tensor sorted_token_ids,
-    Tensor experts_ids,
-    Tensor num_tokens_post_pad,
-    Tensor cumsum_buffer,
+    SglTensor sorted_token_ids,
+    SglTensor experts_ids,
+    SglTensor num_tokens_post_pad,
+    SglTensor cumsum_buffer,
     bool pad_sorted_token_ids,
     bool ignore_invalid_expert) {
-  const cudaStream_t stream = SGL_CURRENT_CUDA_STREAM();
+  const cudaStream_t stream = sgl_kernel::get_current_cuda_stream();
 
   int threads = 1024;
   threads = ((threads + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
@@ -432,10 +412,10 @@ void moe_align_block_size(
 
       auto small_batch_expert_kernel = moe_align_block_size_small_batch_expert_kernel<scalar_t, fill_threads>;
       small_batch_expert_kernel<<<1, fill_threads + threads, shared_mem_size, stream>>>(
-          SGL_READ_DATA_PTR(topk_ids, scalar_t),
-          SGL_MUTABLE_DATA_PTR(sorted_token_ids, int32_t),
-          SGL_MUTABLE_DATA_PTR(experts_ids, int32_t),
-          SGL_MUTABLE_DATA_PTR(num_tokens_post_pad, int32_t),
+          topk_ids.const_data_ptr<scalar_t>(),
+          sorted_token_ids.mutable_data_ptr<int32_t>(),
+          experts_ids.mutable_data_ptr<int32_t>(),
+          num_tokens_post_pad.mutable_data_ptr<int32_t>(),
           num_experts,
           block_size,
           topk_ids.numel(),
@@ -448,14 +428,14 @@ void moe_align_block_size(
       const size_t scan_size = next_pow2(num_experts);
       const size_t shared_mem_size = (num_experts + (num_experts + 1) + scan_size + WARP_SIZE) * sizeof(int32_t);
       align_kernel<<<2, threads, shared_mem_size, stream>>>(
-          SGL_READ_DATA_PTR(topk_ids, scalar_t),
-          SGL_MUTABLE_DATA_PTR(sorted_token_ids, int32_t),
-          SGL_MUTABLE_DATA_PTR(experts_ids, int32_t),
-          SGL_MUTABLE_DATA_PTR(num_tokens_post_pad, int32_t),
+          topk_ids.const_data_ptr<scalar_t>(),
+          sorted_token_ids.mutable_data_ptr<int32_t>(),
+          experts_ids.mutable_data_ptr<int32_t>(),
+          num_tokens_post_pad.mutable_data_ptr<int32_t>(),
           num_experts,
           block_size,
           topk_ids.numel(),
-          SGL_MUTABLE_DATA_PTR(cumsum_buffer, int32_t),
+          cumsum_buffer.mutable_data_ptr<int32_t>(),
           pad_sorted_token_ids,
           ignore_invalid_expert,
           scan_size,
@@ -470,18 +450,18 @@ void moe_align_block_size(
       // Avoid serialised atomic add by using LDS.
       auto sort_kernel = count_and_sort_expert_tokens_lds_kernel<scalar_t>;
       sort_kernel<<<std::min(actual_blocks, 256), block_threads, 2 * num_experts * sizeof(int32_t), stream>>>(
-          topk_ids.data_ptr<scalar_t>(),
-          sorted_token_ids.data_ptr<int32_t>(),
-          cumsum_buffer.data_ptr<int32_t>(),
+          topk_ids.const_data_ptr<scalar_t>(),
+          sorted_token_ids.mutable_data_ptr<int32_t>(),
+          cumsum_buffer.mutable_data_ptr<int32_t>(),
           topk_ids.numel(),
           ignore_invalid_expert,
           static_cast<int32_t>(num_experts));
 #else
       auto sort_kernel = count_and_sort_expert_tokens_kernel<scalar_t>;
       sort_kernel<<<actual_blocks, block_threads, 0, stream>>>(
-          SGL_READ_DATA_PTR(topk_ids, scalar_t),
-          SGL_MUTABLE_DATA_PTR(sorted_token_ids, int32_t),
-          SGL_MUTABLE_DATA_PTR(cumsum_buffer, int32_t),
+          topk_ids.const_data_ptr<scalar_t>(),
+          sorted_token_ids.mutable_data_ptr<int32_t>(),
+          cumsum_buffer.mutable_data_ptr<int32_t>(),
           topk_ids.numel(),
           ignore_invalid_expert);
 #endif
@@ -491,9 +471,5 @@ void moe_align_block_size(
 
 #ifdef TORCH_TARGET_VERSION
 #undef CEILDIV
-#undef WARP_SIZE
 #endif
 #undef SGL_DISPATCH_INTEGRAL_TYPES
-#undef SGL_CURRENT_CUDA_STREAM
-#undef SGL_MUTABLE_DATA_PTR
-#undef SGL_READ_DATA_PTR

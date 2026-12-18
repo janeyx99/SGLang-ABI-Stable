@@ -1,54 +1,3 @@
-#ifdef TORCH_TARGET_VERSION
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <torch/csrc/stable/tensor.h>
-#include <torch/headeronly/core/Dispatch.h>
-#include <torch/headeronly/core/ScalarType.h>
-#include <torch/headeronly/util/BFloat16.h>
-#include <torch/headeronly/util/Exception.h>
-#include <torch/headeronly/util/Half.h>
-
-#include "moe/moe_ops.h"
-#undef SGL_CONST_DATA_PTR
-#undef SGL_MUTABLE_DATA_PTR
-#include "sgl_kernel_cuda_stream.h"
-
-using Tensor = torch::stable::Tensor;
-using ScalarType = torch::headeronly::ScalarType;
-using HalfType = torch::headeronly::Half;
-using BFloat16Type = torch::headeronly::BFloat16;
-
-#define SGL_CHECK(...) STD_TORCH_CHECK(__VA_ARGS__)
-#define SGL_CURRENT_CUDA_STREAM() sgl_kernel::stable::get_current_cuda_stream()
-#define SGL_CONST_DATA_PTR(tensor, type) tensor.const_data_ptr<type>()
-#define SGL_MUTABLE_DATA_PTR(tensor, type) tensor.mutable_data_ptr<type>()
-#define SGL_DISPATCH_FLOATING_TYPES_AND2(TYPE, NAME, ...)                                                  \
-  THO_DISPATCH_SWITCH(                                                                                     \
-      TYPE,                                                                                                \
-      NAME,                                                                                                \
-      THO_DISPATCH_CASE(ScalarType::Double, __VA_ARGS__) THO_DISPATCH_CASE(ScalarType::Float, __VA_ARGS__) \
-          THO_DISPATCH_CASE(ScalarType::Half, __VA_ARGS__) THO_DISPATCH_CASE(ScalarType::BFloat16, __VA_ARGS__))
-#else
-#include <ATen/OpMathType.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/all.h>
-
-#include "utils.h"
-
-using Tensor = at::Tensor;
-using ScalarType = at::ScalarType;
-using HalfType = at::Half;
-using BFloat16Type = at::BFloat16;
-
-#define SGL_CHECK(...) TORCH_CHECK(__VA_ARGS__)
-#define SGL_CURRENT_CUDA_STREAM() at::cuda::getCurrentCUDAStream()
-#define SGL_CONST_DATA_PTR(tensor, type) tensor.data_ptr<type>()
-#define SGL_MUTABLE_DATA_PTR(tensor, type) tensor.data_ptr<type>()
-#define SGL_DISPATCH_FLOATING_TYPES_AND2(TYPE, NAME, ...) \
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, TYPE, NAME, __VA_ARGS__)
-#endif
-
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
@@ -57,8 +6,24 @@ using BFloat16Type = at::BFloat16;
 #include <type_traits>
 
 #include "cutlass/array.h"
+#include "moe/moe_ops.h"
+#include "sgl_kernel_stream.h"
+
+using HalfType = SglHalf;
+using BFloat16Type = SglBFloat16;
 
 #ifdef TORCH_TARGET_VERSION
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <torch/headeronly/core/Dispatch.h>
+
+#define SGL_DISPATCH_FLOATING_TYPES_AND2(TYPE, NAME, ...)                                                        \
+  THO_DISPATCH_SWITCH(                                                                                           \
+      TYPE,                                                                                                      \
+      NAME,                                                                                                      \
+      THO_DISPATCH_CASE(SglScalarType::Double, __VA_ARGS__) THO_DISPATCH_CASE(SglScalarType::Float, __VA_ARGS__) \
+          THO_DISPATCH_CASE(SglScalarType::Half, __VA_ARGS__) THO_DISPATCH_CASE(SglScalarType::BFloat16, __VA_ARGS__))
+
 template <typename T>
 struct stable_opmath_type {
   using type = T;
@@ -73,12 +38,15 @@ template <>
 struct stable_opmath_type<BFloat16Type> {
   using type = float;
 };
-#endif
 
-#ifdef TORCH_TARGET_VERSION
 template <typename T>
 using opmath_t = typename stable_opmath_type<T>::type;
 #else
+#include <ATen/OpMathType.h>
+
+#define SGL_DISPATCH_FLOATING_TYPES_AND2(TYPE, NAME, ...) \
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, TYPE, NAME, __VA_ARGS__)
+
 template <typename T>
 using opmath_t = at::opmath_type<T>;
 #endif
@@ -296,16 +264,16 @@ __global__ void moe_sum_reduce_kernel_warp_token_general(
   }
 }
 
-void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor) {
-  SGL_CHECK(input.is_cuda(), "input must be CUDA tensor");
-  SGL_CHECK(output.is_cuda(), "output must be CUDA tensor");
-  SGL_CHECK(input.dim() == 3, "input must be a 3D tensor like [token_num, topk_num, hidden_dim]");
-  SGL_CHECK(output.dim() == 2, "output must be [token_num, hidden_dim]");
-  SGL_CHECK(input.size(0) == output.size(0), "token dim mismatch");
-  SGL_CHECK(input.size(2) == output.size(1), "hidden_dim mismatch");
+void moe_sum_reduce(SglTensor& input, SglTensor& output, double routed_scaling_factor) {
+  SGL_TORCH_CHECK(input.is_cuda(), "input must be CUDA tensor");
+  SGL_TORCH_CHECK(output.is_cuda(), "output must be CUDA tensor");
+  SGL_TORCH_CHECK(input.dim() == 3, "input must be a 3D tensor like [token_num, topk_num, hidden_dim]");
+  SGL_TORCH_CHECK(output.dim() == 2, "output must be [token_num, hidden_dim]");
+  SGL_TORCH_CHECK(input.size(0) == output.size(0), "token dim mismatch");
+  SGL_TORCH_CHECK(input.size(2) == output.size(1), "hidden_dim mismatch");
 
-  SGL_CHECK(input.is_contiguous(), "expect input to be contiguous");
-  SGL_CHECK(output.is_contiguous(), "expect output to be contiguous");
+  SGL_TORCH_CHECK(input.is_contiguous(), "expect input to be contiguous");
+  SGL_TORCH_CHECK(output.is_contiguous(), "expect output to be contiguous");
 
   const int64_t token_num = input.size(0);
   const int64_t topk_num = input.size(1);
@@ -315,10 +283,10 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
   const int64_t in_stride_topk = input.stride(1);
   const int64_t out_stride_token = output.stride(0);
 
-  auto stream = SGL_CURRENT_CUDA_STREAM();
+  auto stream = sgl_kernel::get_current_cuda_stream();
 
   const bool fast_bf16_vec_ok =
-      (input.scalar_type() == ScalarType::BFloat16) && (token_num > 256) && (hidden_dim % BF16_VEC == 0);
+      (input.scalar_type() == SglScalarType::BFloat16) && (token_num > 256) && (hidden_dim % BF16_VEC == 0);
 
   // Fast path for bf16 vectorize
   if (fast_bf16_vec_ok) {
@@ -337,8 +305,8 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
 
     const float scale = static_cast<float>(routed_scaling_factor);
     moe_sum_reduce_warp_per_token_vec_kernel<WARPS_PER_BLOCK><<<grid, block, 0, stream>>>(
-        reinterpret_cast<const BFloat16Type*>(SGL_CONST_DATA_PTR(input, BFloat16Type)),
-        reinterpret_cast<BFloat16Type*>(SGL_MUTABLE_DATA_PTR(output, BFloat16Type)),
+        input.const_data_ptr<BFloat16Type>(),
+        output.mutable_data_ptr<BFloat16Type>(),
         token_num,
         hidden_dim,
         topk_num,
@@ -347,7 +315,7 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
         out_stride_token,
         scale);
 
-    SGL_CHECK(cudaGetLastError() == cudaSuccess, "moe_sum_reduce CUDA kernel (bf16 vec) launch failed");
+    SGL_TORCH_CHECK(cudaGetLastError() == cudaSuccess, "moe_sum_reduce CUDA kernel (bf16 vec) launch failed");
     return;
   }
 
@@ -365,8 +333,8 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
 
 #define LAUNCH_SMALL_TOKEN_KERNEL(TOPK)                               \
   moe_sum_reduce_kernel<scalar_t_, TOPK><<<grid, block, 0, stream>>>( \
-      SGL_CONST_DATA_PTR(input, scalar_t_),                           \
-      SGL_MUTABLE_DATA_PTR(output, scalar_t_),                        \
+      input.const_data_ptr<scalar_t_>(),                              \
+      output.mutable_data_ptr<scalar_t_>(),                           \
       token_num,                                                      \
       hidden_dim,                                                     \
       in_stride_token,                                                \
@@ -394,8 +362,8 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
           break;
         default:  // launch general kernel
           moe_sum_reduce_kernel_general<scalar_t_><<<grid, block, 0, stream>>>(
-              SGL_CONST_DATA_PTR(input, scalar_t_),
-              SGL_MUTABLE_DATA_PTR(output, scalar_t_),
+              input.const_data_ptr<scalar_t_>(),
+              output.mutable_data_ptr<scalar_t_>(),
               token_num,
               hidden_dim,
               in_stride_token,
@@ -407,7 +375,7 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
     });
 #undef LAUNCH_SMALL_TOKEN_KERNEL
 
-    SGL_CHECK(cudaGetLastError() == cudaSuccess, "moe_sum_reduce CUDA kernel (small-token) launch failed");
+    SGL_TORCH_CHECK(cudaGetLastError() == cudaSuccess, "moe_sum_reduce CUDA kernel (small-token) launch failed");
 
   } else {
     // ---------- warp-per-token ----------
@@ -425,8 +393,8 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
 
 #define LAUNCH_WARP_PER_TOKEN_KERNEL(TOPK)                                                             \
   moe_sum_reduce_kernel_warp_token_topk<scalar_t_, TOPK, WARPS_PER_BLOCK><<<grid, block, 0, stream>>>( \
-      SGL_CONST_DATA_PTR(input, scalar_t_),                                                            \
-      SGL_MUTABLE_DATA_PTR(output, scalar_t_),                                                         \
+      input.const_data_ptr<scalar_t_>(),                                                               \
+      output.mutable_data_ptr<scalar_t_>(),                                                            \
       token_num,                                                                                       \
       hidden_dim,                                                                                      \
       in_stride_token,                                                                                 \
@@ -454,8 +422,8 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
           break;
         default:  // launch general kernel
           moe_sum_reduce_kernel_warp_token_general<scalar_t_, WARPS_PER_BLOCK><<<grid, block, 0, stream>>>(
-              SGL_CONST_DATA_PTR(input, scalar_t_),
-              SGL_MUTABLE_DATA_PTR(output, scalar_t_),
+              input.const_data_ptr<scalar_t_>(),
+              output.mutable_data_ptr<scalar_t_>(),
               token_num,
               hidden_dim,
               in_stride_token,
@@ -467,12 +435,8 @@ void moe_sum_reduce(Tensor& input, Tensor& output, double routed_scaling_factor)
     });
 #undef LAUNCH_WARP_PER_TOKEN_KERNEL
 
-    SGL_CHECK(cudaGetLastError() == cudaSuccess, "moe_sum_reduce CUDA kernel (warp-token) launch failed");
+    SGL_TORCH_CHECK(cudaGetLastError() == cudaSuccess, "moe_sum_reduce CUDA kernel (warp-token) launch failed");
   }
 }
 
-#undef SGL_CHECK
-#undef SGL_CURRENT_CUDA_STREAM
-#undef SGL_CONST_DATA_PTR
-#undef SGL_MUTABLE_DATA_PTR
 #undef SGL_DISPATCH_FLOATING_TYPES_AND2

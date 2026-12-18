@@ -10,23 +10,19 @@
 #include <vector>
 
 #include "kvcacheio/transfer.h"
+#include "sgl_kernel_stream.h"
 
 #ifdef TORCH_TARGET_VERSION
 #include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/device.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/ops.h>
-
-#include "sgl_kernel_cuda_stream.h"
-#else
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
 #endif
 
 #if !defined(USE_ROCM) && !defined(USE_MUSA)
 #include <dlfcn.h>
-#define WARP_SIZE 32
+
+#include "sgl_kernel_warp.h"
 #ifndef TORCH_TARGET_VERSION
 #include "pytorch_extension_utils.h"
 #endif
@@ -43,9 +39,6 @@ using SglDeviceType = c10::DeviceType;
 #endif
 
 #ifdef TORCH_TARGET_VERSION
-#define SGL_CUDA_CHECK STD_CUDA_CHECK
-#define SGL_CUDA_KERNEL_LAUNCH_CHECK STD_CUDA_KERNEL_LAUNCH_CHECK
-#define SGL_CONST_TYPED_DATA_PTR(tensor, type) (tensor).const_data_ptr<type>()
 
 namespace {
 
@@ -72,27 +65,12 @@ void Copy(Tensor& dst, const Tensor& src) {
   torch::stable::copy_(dst, src, true);
 }
 
-class CopyDeviceGuard {
- public:
-  explicit CopyDeviceGuard(const Tensor& tensor) : guard_(tensor.get_device_index()) {}
-
- private:
-  torch::stable::accelerator::DeviceGuard guard_;
-};
-
 int32_t CurrentDeviceIndex() {
   return torch::stable::accelerator::getCurrentDeviceIndex();
 }
 
-cudaStream_t CurrentStream() {
-  return sgl_kernel::stable::get_current_cuda_stream();
-}
-
 }  // namespace
 #else
-#define SGL_CUDA_CHECK C10_CUDA_CHECK
-#define SGL_CUDA_KERNEL_LAUNCH_CHECK C10_CUDA_KERNEL_LAUNCH_CHECK
-#define SGL_CONST_TYPED_DATA_PTR(tensor, type) (tensor).data_ptr<type>()
 
 namespace {
 
@@ -112,27 +90,15 @@ void Copy(Tensor& dst, const Tensor& src) {
   dst.copy_(src, /* non_blocking= */ true);
 }
 
-class CopyDeviceGuard {
- public:
-  explicit CopyDeviceGuard(const Tensor& tensor) : guard_(tensor.device()) {}
-
- private:
-  at::cuda::OptionalCUDAGuard guard_;
-};
-
 int32_t CurrentDeviceIndex() {
   return at::cuda::current_device();
-}
-
-cudaStream_t CurrentStream() {
-  return at::cuda::getCurrentCUDAStream();
 }
 
 }  // namespace
 #endif
 
 inline void* resolve_device_accessible_ptr(const Tensor& tensor) {
-  void* ptr = SGL_MUTABLE_DATA_PTR(tensor);
+  void* ptr = tensor.mutable_data_ptr();
 #if defined(USE_ROCM)
   if (tensor.device().type() == SglDeviceType::CPU) {
     void* device_ptr = nullptr;
@@ -488,7 +454,7 @@ void transfer_kv_launcher(
   SGL_TORCH_CHECK(item_size % 8 == 0, "Item byte size must be divisible by 8");
 
 #if !defined(USE_MUSA)
-  const CopyDeviceGuard device_guard(src_indices);
+  const auto guard = sgl_kernel::device_guard(src_indices);
 #endif
 
   auto div_up = [](int64_t x, int64_t y) { return (x + y - 1) / y; };
@@ -502,22 +468,22 @@ void transfer_kv_launcher(
   void* dst_k_ptr = dst_k.defined() ? resolve_device_accessible_ptr(dst_k) : nullptr;
   const void* src_v_ptr = IsMLA || !src_v.defined() ? nullptr : resolve_device_accessible_ptr(src_v);
   void* dst_v_ptr = IsMLA || !dst_v.defined() ? nullptr : resolve_device_accessible_ptr(dst_v);
-  const uintptr_t* src_k_tbl_ptr = src_k_layers.defined() ? SGL_CONST_TYPED_DATA_PTR(src_k_layers, uintptr_t) : nullptr;
-  const uintptr_t* dst_k_tbl_ptr = dst_k_layers.defined() ? SGL_CONST_TYPED_DATA_PTR(dst_k_layers, uintptr_t) : nullptr;
+  const uintptr_t* src_k_tbl_ptr = src_k_layers.defined() ? src_k_layers.const_data_ptr<uintptr_t>() : nullptr;
+  const uintptr_t* dst_k_tbl_ptr = dst_k_layers.defined() ? dst_k_layers.const_data_ptr<uintptr_t>() : nullptr;
   const uintptr_t* src_v_tbl_ptr =
-      IsMLA || !src_v_layers.defined() ? nullptr : SGL_CONST_TYPED_DATA_PTR(src_v_layers, uintptr_t);
+      IsMLA || !src_v_layers.defined() ? nullptr : src_v_layers.const_data_ptr<uintptr_t>();
   const uintptr_t* dst_v_tbl_ptr =
-      IsMLA || !dst_v_layers.defined() ? nullptr : SGL_CONST_TYPED_DATA_PTR(dst_v_layers, uintptr_t);
+      IsMLA || !dst_v_layers.defined() ? nullptr : dst_v_layers.const_data_ptr<uintptr_t>();
 
-  cudaStream_t torch_current_stream = CurrentStream();
+  cudaStream_t torch_current_stream = sgl_kernel::get_current_cuda_stream();
   if constexpr (PageHeadLayout) {
     transfer_page_head_kernel_impl<SrcOffsetFn, DstOffsetFn><<<grid_dim, threads_per_block, 0, torch_current_stream>>>(
         src_k_ptr,
         dst_k_ptr,
         src_v_ptr,
         dst_v_ptr,
-        SGL_CONST_TYPED_DATA_PTR(src_indices, int64_t),
-        SGL_CONST_TYPED_DATA_PTR(dst_indices, int64_t),
+        src_indices.const_data_ptr<int64_t>(),
+        dst_indices.const_data_ptr<int64_t>(),
         start_layer_id,
         num_layers_to_process,
         num_items,
@@ -537,8 +503,8 @@ void transfer_kv_launcher(
         dst_k_ptr,
         src_v_ptr,
         dst_v_ptr,
-        SGL_CONST_TYPED_DATA_PTR(src_indices, int64_t),
-        SGL_CONST_TYPED_DATA_PTR(dst_indices, int64_t),
+        src_indices.const_data_ptr<int64_t>(),
+        dst_indices.const_data_ptr<int64_t>(),
         start_layer_id,
         num_layers_to_process,
         num_items,
@@ -908,8 +874,8 @@ void transfer_kv_direct(
 
   const auto num_indices = src_indices_cpu.numel();
   const int64_t num_layers = src_layers.size();
-  const int64_t* src_indices_ptr = SGL_CONST_TYPED_DATA_PTR(src_indices_cpu, int64_t);
-  const int64_t* dst_indices_ptr = SGL_CONST_TYPED_DATA_PTR(dst_indices_cpu, int64_t);
+  const int64_t* src_indices_ptr = src_indices_cpu.const_data_ptr<int64_t>();
+  const int64_t* dst_indices_ptr = dst_indices_cpu.const_data_ptr<int64_t>();
 
   int64_t start_index = 0;
   int64_t end_index = 0;
@@ -959,12 +925,12 @@ void transfer_embedding_ranges_direct(
 
   const auto copy_device = src.is_cuda() ? src.device() : dst.device();
   const Tensor& copy_tensor = src.is_cuda() ? src : dst;
-  const CopyDeviceGuard device_guard(copy_tensor);
-  const cudaStream_t stream = CurrentStream();
+  const auto guard = sgl_kernel::device_guard(copy_tensor);
+  const cudaStream_t stream = sgl_kernel::get_current_cuda_stream();
 
   const size_t row_bytes = static_cast<size_t>(src.size(1)) * src.element_size();
-  const char* src_base = static_cast<const char*>(SGL_CONST_DATA_PTR(src));
-  char* dst_base = static_cast<char*>(SGL_MUTABLE_DATA_PTR(dst));
+  const char* src_base = static_cast<const char*>(src.const_data_ptr());
+  char* dst_base = static_cast<char*>(dst.mutable_data_ptr());
 
   thread_local std::vector<void*> batch_srcs;
   thread_local std::vector<void*> batch_dsts;
@@ -1105,8 +1071,8 @@ inline void transfer_kv_page_first_direct_impl(
   auto src_indices_cpu = ToCpu(src_indices);
   auto dst_indices_cpu = ToCpu(dst_indices);
   const int64_t num_pages = src_indices_cpu.size(0) / page_size;
-  const int64_t* src_indices_ptr = SGL_CONST_TYPED_DATA_PTR(src_indices_cpu, int64_t);
-  const int64_t* dst_indices_ptr = SGL_CONST_TYPED_DATA_PTR(dst_indices_cpu, int64_t);
+  const int64_t* src_indices_ptr = src_indices_cpu.const_data_ptr<int64_t>();
+  const int64_t* dst_indices_ptr = dst_indices_cpu.const_data_ptr<int64_t>();
 
   auto fallback_to_page_copy = [&]() {
     if constexpr (IsLf2Pf) {
@@ -1160,8 +1126,8 @@ inline void transfer_kv_page_first_direct_impl(
     std::vector<size_t> b_sizes;
     auto batch_append = [&](const Tensor& s, const Tensor& d, int64_t si, int64_t di, int64_t ps) {
       const int64_t esz = s.element_size();
-      b_srcs.push_back(const_cast<char*>(static_cast<const char*>(SGL_CONST_DATA_PTR(s))) + si * s.stride(0) * esz);
-      b_dsts.push_back(static_cast<char*>(SGL_MUTABLE_DATA_PTR(d)) + di * d.stride(0) * esz);
+      b_srcs.push_back(const_cast<char*>(static_cast<const char*>(s.const_data_ptr())) + si * s.stride(0) * esz);
+      b_dsts.push_back(static_cast<char*>(d.mutable_data_ptr()) + di * d.stride(0) * esz);
       b_sizes.push_back(static_cast<size_t>(ps) * static_cast<size_t>(s.stride(0)) * static_cast<size_t>(esz));
     };
     if constexpr (IsLf2Pf) {
@@ -1214,7 +1180,7 @@ inline void transfer_kv_page_first_direct_impl(
           nullptr,
           0,
           &fail_idx,
-          at::cuda::getCurrentCUDAStream().stream());
+          sgl_kernel::get_current_cuda_stream());
       if (err != hipSuccess) {
         TORCH_WARN_ONCE("hipMemcpyBatchAsync failed (", hipGetErrorString(err), "), falling back to per-page copy");
         fallback_to_page_copy();
@@ -1266,7 +1232,7 @@ inline void transfer_kv_page_first_direct_impl(
   std::vector<size_t> attrs_idxs(1, 0);
   cudaMemcpyAttributes attrs{};
   const int device_id = CurrentDeviceIndex();
-  const cudaStream_t stream = CurrentStream();
+  const cudaStream_t stream = sgl_kernel::get_current_cuda_stream();
 
   auto append_copy = [&](void* src, void* dst, size_t size_bytes) {
     batch_srcs.push_back(src);
@@ -1301,15 +1267,15 @@ inline void transfer_kv_page_first_direct_impl(
 
       for (int64_t j = 0; j < num_layers; ++j) {
         const char* src_k_ptr =
-            static_cast<const char*>(SGL_CONST_DATA_PTR(src_ptrs[j])) + s_index * src_stride0 * elem_size;
-        char* dst_k_ptr = static_cast<char*>(SGL_MUTABLE_DATA_PTR(dst_ptrs[0])) + d_index * dst_stride0 * elem_size +
+            static_cast<const char*>(src_ptrs[j].const_data_ptr()) + s_index * src_stride0 * elem_size;
+        char* dst_k_ptr = static_cast<char*>(dst_ptrs[0].mutable_data_ptr()) + d_index * dst_stride0 * elem_size +
                           (start_layer_id + j) * dst_stride1 * elem_size;
         append_copy(const_cast<char*>(src_k_ptr), dst_k_ptr, copy_size_bytes);
 
         if (!is_mla) {
-          const char* src_v_ptr = static_cast<const char*>(SGL_CONST_DATA_PTR(src_ptrs[j + num_layers])) +
-                                  s_index * src_stride0 * elem_size;
-          char* dst_v_ptr = static_cast<char*>(SGL_MUTABLE_DATA_PTR(dst_ptrs[1])) + d_index * dst_stride0 * elem_size +
+          const char* src_v_ptr =
+              static_cast<const char*>(src_ptrs[j + num_layers].const_data_ptr()) + s_index * src_stride0 * elem_size;
+          char* dst_v_ptr = static_cast<char*>(dst_ptrs[1].mutable_data_ptr()) + d_index * dst_stride0 * elem_size +
                             (start_layer_id + j) * dst_stride1 * elem_size;
           append_copy(const_cast<char*>(src_v_ptr), dst_v_ptr, copy_size_bytes);
         }
@@ -1342,16 +1308,16 @@ inline void transfer_kv_page_first_direct_impl(
       auto d_index = dst_indices_ptr[i * page_size];
 
       for (int64_t j = 0; j < num_layers; ++j) {
-        const char* src_k_ptr = static_cast<const char*>(SGL_CONST_DATA_PTR(src_ptrs[0])) +
+        const char* src_k_ptr = static_cast<const char*>(src_ptrs[0].const_data_ptr()) +
                                 s_index * src_stride0 * elem_size + (start_layer_id + j) * src_stride1 * elem_size;
-        char* dst_k_ptr = static_cast<char*>(SGL_MUTABLE_DATA_PTR(dst_ptrs[j])) + d_index * dst_stride0 * elem_size;
+        char* dst_k_ptr = static_cast<char*>(dst_ptrs[j].mutable_data_ptr()) + d_index * dst_stride0 * elem_size;
         append_copy(const_cast<char*>(src_k_ptr), dst_k_ptr, copy_size_bytes);
 
         if (!is_mla) {
-          const char* src_v_ptr = static_cast<const char*>(SGL_CONST_DATA_PTR(src_ptrs[1])) +
+          const char* src_v_ptr = static_cast<const char*>(src_ptrs[1].const_data_ptr()) +
                                   s_index * src_stride0 * elem_size + (start_layer_id + j) * src_stride1 * elem_size;
           char* dst_v_ptr =
-              static_cast<char*>(SGL_MUTABLE_DATA_PTR(dst_ptrs[j + num_layers])) + d_index * dst_stride0 * elem_size;
+              static_cast<char*>(dst_ptrs[j + num_layers].mutable_data_ptr()) + d_index * dst_stride0 * elem_size;
           append_copy(const_cast<char*>(src_v_ptr), dst_v_ptr, copy_size_bytes);
         }
       }
@@ -1419,7 +1385,3 @@ void transfer_kv_all_layer_direct_lf_pf(
     int64_t page_size) {
   transfer_kv_page_first_direct_impl<true>(src_ptrs, dst_ptrs, src_indices, dst_indices, 0, page_size);
 }
-
-#undef SGL_CONST_TYPED_DATA_PTR
-#undef SGL_CUDA_KERNEL_LAUNCH_CHECK
-#undef SGL_CUDA_CHECK

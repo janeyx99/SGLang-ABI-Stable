@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "allreduce/allreduce_ops.h"
+#include "sgl_kernel_stream.h"
 
 #ifdef TORCH_TARGET_VERSION
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
@@ -14,8 +15,6 @@
 #include <torch/headeronly/core/ScalarType.h>
 #include <torch/headeronly/util/Exception.h>
 #include <torch/headeronly/util/shim_utils.h>
-
-#include "sgl_kernel_cuda_stream.h"
 
 using Tensor = torch::stable::Tensor;
 using ScalarType = torch::headeronly::ScalarType;
@@ -59,7 +58,7 @@ fptr_t init_custom_ar(const std::vector<fptr_t>& fake_ipc_ptrs, Tensor& rank_dat
     ipc_ptrs[i] = reinterpret_cast<sglang::Signal*>(fake_ipc_ptrs[i]);
   }
   return (fptr_t) new sglang::CustomAllreduce(
-      ipc_ptrs, SGL_MUTABLE_DATA_PTR(rank_data), rank_data.numel(), rank, world_size, full_nvlink);
+      ipc_ptrs, rank_data.mutable_data_ptr(), rank_data.numel(), rank, world_size, full_nvlink);
 }
 
 /**
@@ -101,15 +100,8 @@ bool _is_weak_contiguous(Tensor& t) {
  */
 void all_reduce(fptr_t _fa, Tensor& inp, Tensor& out, fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes) {
   auto fa = reinterpret_cast<sglang::CustomAllreduce*>(_fa);
-#ifdef TORCH_TARGET_VERSION
-  STD_TORCH_CHECK(inp.is_cuda(), "CUDAGuardImpl initialized with non-CUDA DeviceType: cpu");
-  const auto device_index = inp.get_device_index();
-  const torch::stable::accelerator::DeviceGuard device_guard(device_index);
-  const cudaStream_t stream = sgl_kernel::stable::get_current_cuda_stream(device_index);
-#else
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
-  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
-#endif
+  const auto guard = sgl_kernel::device_guard(inp);
+  const cudaStream_t stream = sgl_kernel::get_current_cuda_stream();
 
   SGL_CHECK_EQ(inp.scalar_type(), out.scalar_type());
   SGL_CHECK_EQ(inp.numel(), out.numel());
@@ -119,26 +111,19 @@ void all_reduce(fptr_t _fa, Tensor& inp, Tensor& out, fptr_t _reg_buffer, int64_
   auto reg_buffer = reinterpret_cast<void*>(_reg_buffer);
   if (reg_buffer) {
     SGL_CHECK_LE(input_size, reg_buffer_sz_bytes);
-#ifdef TORCH_TARGET_VERSION
-    STD_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size, cudaMemcpyDeviceToDevice, stream));
-#else
-    AT_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.data_ptr(), input_size, cudaMemcpyDeviceToDevice, stream));
-#endif
+    SGL_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size, cudaMemcpyDeviceToDevice, stream));
   } else {
-    reg_buffer = const_cast<void*>(SGL_CONST_DATA_PTR(inp));
+    reg_buffer = const_cast<void*>(inp.const_data_ptr());
   }
   switch (out.scalar_type()) {
     case ScalarType::Float: {
       fa->allreduce<float>(
-          stream,
-          reinterpret_cast<float*>(reg_buffer),
-          reinterpret_cast<float*>(SGL_MUTABLE_DATA_PTR(out)),
-          out.numel());
+          stream, reinterpret_cast<float*>(reg_buffer), reinterpret_cast<float*>(out.mutable_data_ptr()), out.numel());
       break;
     }
     case ScalarType::Half: {
       fa->allreduce<half>(
-          stream, reinterpret_cast<half*>(reg_buffer), reinterpret_cast<half*>(SGL_MUTABLE_DATA_PTR(out)), out.numel());
+          stream, reinterpret_cast<half*>(reg_buffer), reinterpret_cast<half*>(out.mutable_data_ptr()), out.numel());
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
@@ -146,7 +131,7 @@ void all_reduce(fptr_t _fa, Tensor& inp, Tensor& out, fptr_t _reg_buffer, int64_
       fa->allreduce<nv_bfloat16>(
           stream,
           reinterpret_cast<nv_bfloat16*>(reg_buffer),
-          reinterpret_cast<nv_bfloat16*>(SGL_MUTABLE_DATA_PTR(out)),
+          reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()),
           out.numel());
       break;
     }

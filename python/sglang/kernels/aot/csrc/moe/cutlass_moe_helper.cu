@@ -83,20 +83,20 @@ __global__ void get_group_gemm_starts(
     get_group_gemm_starts<cutlass::float_e4m3_t, C_TYPE, float, LayoutSFA, LayoutSFB, ScaleConfig> \
         <<<1, num_experts, 0, stream>>>(                                                           \
             static_cast<int32_t*>(SGL_CONST_RAW_PTR(expert_offsets)),                              \
-            static_cast<cutlass::float_e4m3_t**>(SGL_MUTABLE_RAW_PTR(a_ptrs)),                     \
-            static_cast<cutlass::float_e4m3_t**>(SGL_MUTABLE_RAW_PTR(b_ptrs)),                     \
-            static_cast<C_TYPE**>(SGL_MUTABLE_RAW_PTR(out_ptrs)),                                  \
-            static_cast<float**>(SGL_MUTABLE_RAW_PTR(a_scales_ptrs)),                              \
-            static_cast<float**>(SGL_MUTABLE_RAW_PTR(b_scales_ptrs)),                              \
+            static_cast<cutlass::float_e4m3_t**>(a_ptrs.mutable_data_ptr()),                       \
+            static_cast<cutlass::float_e4m3_t**>(b_ptrs.mutable_data_ptr()),                       \
+            static_cast<C_TYPE**>(out_ptrs.mutable_data_ptr()),                                    \
+            static_cast<float**>(a_scales_ptrs.mutable_data_ptr()),                                \
+            static_cast<float**>(b_scales_ptrs.mutable_data_ptr()),                                \
             static_cast<cutlass::float_e4m3_t*>(SGL_CONST_RAW_PTR(a_tensors)),                     \
             static_cast<cutlass::float_e4m3_t*>(SGL_CONST_RAW_PTR(b_tensors)),                     \
-            static_cast<C_TYPE*>(SGL_MUTABLE_RAW_PTR(out_tensors)),                                \
+            static_cast<C_TYPE*>(out_tensors.mutable_data_ptr()),                                  \
             static_cast<float*>(SGL_CONST_RAW_PTR(a_scales)),                                      \
             static_cast<float*>(SGL_CONST_RAW_PTR(b_scales)),                                      \
-            reinterpret_cast<LayoutSFA*>(SGL_MUTABLE_RAW_PTR(layout_sfa)),                         \
-            reinterpret_cast<LayoutSFB*>(SGL_MUTABLE_RAW_PTR(layout_sfb)),                         \
+            reinterpret_cast<LayoutSFA*>(layout_sfa.mutable_data_ptr()),                           \
+            reinterpret_cast<LayoutSFB*>(layout_sfb.mutable_data_ptr()),                           \
             static_cast<int*>(SGL_CONST_RAW_PTR(problem_sizes)),                                   \
-            static_cast<int*>(SGL_MUTABLE_RAW_PTR(problem_sizes_transpose)),                       \
+            static_cast<int*>(problem_sizes_transpose.mutable_data_ptr()),                         \
             transpose);                                                                            \
   }
 
@@ -129,14 +129,14 @@ void run_get_group_gemm_starts(
   SGL_CHECK_NO_MSG(a_tensors.size(1) % 128 == 0 or a_tensors.size(0) % 128 == 0);
 
   int num_experts = (int)expert_offsets.size(0);
-  auto stream = SGL_TENSOR_CUDA_STREAM(a_tensors);
+  auto stream = sgl_kernel::stable::get_current_cuda_stream(a_tensors.get_device_index());
 
   if (false) {
   }
   __CALL_GET_STARTS_KERNEL(ScalarType::BFloat16, cutlass::bfloat16_t, LayoutSFA, LayoutSFB, ScaleConfig)
   __CALL_GET_STARTS_KERNEL(ScalarType::Half, half, LayoutSFA, LayoutSFB, ScaleConfig)
   else {
-    SGL_CHECK(false, "Invalid output type (must be float16 or bfloat16)");
+    STD_TORCH_CHECK(false, "Invalid output type (must be float16 or bfloat16)");
   }
 }
 }  // namespace

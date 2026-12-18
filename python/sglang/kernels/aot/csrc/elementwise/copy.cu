@@ -1,14 +1,5 @@
 #include "elementwise/elementwise_ops.h"
-
-#ifdef TORCH_TARGET_VERSION
-#include <cuda_runtime.h>
-#include <torch/csrc/stable/macros.h>
-
-#include "sgl_kernel_cuda_stream.h"
-#else
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#endif
+#include "sgl_kernel_stream.h"
 
 template <int N>
 struct InputArray {
@@ -46,17 +37,9 @@ void copy_to_gpu_no_ce_impl(const SglTensor& input, SglTensor& output) {
   // may use multi thread blocks if performance bottleneck
   dim3 grid(1);
   dim3 block(static_cast<int>(input.numel()));
-#ifdef TORCH_TARGET_VERSION
-  cudaStream_t stream = sgl_kernel::stable::get_current_cuda_stream();
-#else
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-#endif
+  cudaStream_t stream = sgl_kernel::get_current_cuda_stream();
   copy_to_gpu_no_ce_kernel<<<grid, block, 0, stream>>>(input_array, output.mutable_data_ptr<int>());
-#ifdef TORCH_TARGET_VERSION
-  STD_CUDA_KERNEL_LAUNCH_CHECK();
-#else
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-#endif
+  SGL_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void copy_to_gpu_no_ce(const SglTensor& input, SglTensor& output) {

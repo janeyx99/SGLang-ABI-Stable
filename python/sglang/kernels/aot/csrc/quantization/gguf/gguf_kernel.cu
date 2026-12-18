@@ -67,12 +67,12 @@ namespace {
 
 template <typename T>
 const T* ReadPtr(const Tensor& tensor) {
-  return static_cast<const T*>(SGL_CONST_DATA_PTR(tensor));
+  return static_cast<const T*>(tensor.const_data_ptr());
 }
 
 template <typename T>
 T* MutablePtr(const Tensor& tensor) {
-  return static_cast<T*>(SGL_MUTABLE_DATA_PTR(tensor));
+  return static_cast<T*>(tensor.mutable_data_ptr());
 }
 
 #ifdef TORCH_TARGET_VERSION
