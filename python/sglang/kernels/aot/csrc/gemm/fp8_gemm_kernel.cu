@@ -57,6 +57,7 @@ limitations under the License.
 #include "math.hpp"
 #include "sgl_kernel_cuda_device.h"
 #include "sgl_kernel_cuda_stream.h"
+#include "sgl_kernel_torch_utils.h"
 
 using namespace cute;
 
@@ -1222,7 +1223,7 @@ torch::stable::Tensor fp8_scaled_mm(
     STD_TORCH_CHECK(bias->scalar_type() == out_dtype, "bias dtype must match output dtype");
   }
 
-  torch::stable::Tensor out = torch::stable::new_empty(mat_a, {mat_a.size(0), mat_b.size(1)}, out_dtype);
+  torch::stable::Tensor out = sgl_kernel::stable::new_empty(mat_a, {mat_a.size(0), mat_b.size(1)}, out_dtype);
   STD_TORCH_CHECK(
       (out.size(1) * out.element_size()) % 16 == 0, "out must be multiple of 16 bytes for memory alignment");
 

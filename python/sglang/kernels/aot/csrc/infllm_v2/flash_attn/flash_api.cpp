@@ -12,6 +12,7 @@
 #include <optional>
 
 #include "sgl_kernel_cuda_stream.h"
+#include "sgl_kernel_torch_utils.h"
 
 using torch::headeronly::ScalarType;
 using torch::stable::Tensor;
@@ -347,7 +348,7 @@ std::vector<Tensor> mha_varlen_fwd_stage1(
   }
 
   Tensor out;
-  out = torch::stable::new_empty(q, {0}, q_dtype);
+  out = sgl_kernel::stable::new_empty(q, {0}, q_dtype);
   // if (out_.has_value()) {
   //     out = out_.value();
   //     STD_TORCH_CHECK(out.scalar_type() == q_dtype, "Output must have the same dtype as inputs");
@@ -372,16 +373,16 @@ std::vector<Tensor> mha_varlen_fwd_stage1(
   // Only return softmax if there's dropout to reduce compilation time
   if (return_softmax) {
     // Return tensor with shape (num_heads_k, total_q, max_seqlen_k)
-    p = torch::stable::new_zeros(q, {num_heads_k, total_q / 16, seqlen_k_rounded}, q_dtype);
+    p = sgl_kernel::stable::new_zeros(q, {num_heads_k, total_q / 16, seqlen_k_rounded}, q_dtype);
   } else {
-    p = torch::stable::new_empty(q, {0}, q_dtype);
+    p = sgl_kernel::stable::new_empty(q, {0}, q_dtype);
   }
 
   if (zero_tensors) {
     // out.zero_();
     // softmax_lse.fill_(-std::numeric_limits<float>::infinity());
     if (return_softmax) {
-      torch::stable::zero_(p);
+      sgl_kernel::stable::zero_(p);
     }
   }
 

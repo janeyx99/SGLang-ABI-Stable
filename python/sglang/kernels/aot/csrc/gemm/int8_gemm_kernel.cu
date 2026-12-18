@@ -42,6 +42,7 @@ limitations under the License.
 #include "gemm/gemm_ops.h"
 #include "sgl_kernel_cuda_device.h"
 #include "sgl_kernel_cuda_stream.h"
+#include "sgl_kernel_torch_utils.h"
 
 using TorchTensor = torch::stable::Tensor;
 using ScalarType = torch::headeronly::ScalarType;
@@ -55,7 +56,6 @@ using OptionalTensor = std::optional<TorchTensor>;
 #define SGL_MUTABLE_BYTE_PTR(tensor_) (tensor_).mutable_data_ptr<uint8_t>()
 #define SGL_NEW_EMPTY_1(self_, size_, dtype_) \
   torch::stable::empty({static_cast<int64_t>(size_)}, (dtype_), torch::headeronly::Layout::Strided, (self_).device())
-#define SGL_NEW_EMPTY_2(self_, size0_, size1_, dtype_) torch::stable::new_empty((self_), {(size0_), (size1_)}, (dtype_))
 
 inline int get_current_sm_version() {
   const auto& device_prop = sgl_kernel::stable::get_cached_device_properties();
@@ -749,7 +749,7 @@ TorchTensor int8_scaled_mm(
     STD_TORCH_CHECK(bias->scalar_type() == out_dtype, "bias dtype must match output dtype");
   }
 
-  TorchTensor out = SGL_NEW_EMPTY_2(mat_a, mat_a.size(0), mat_b.size(1), out_dtype);
+  TorchTensor out = sgl_kernel::stable::new_empty(mat_a, {mat_a.size(0), mat_b.size(1)}, out_dtype);
 
   auto sm_version = SGL_GET_SM_VERSION();
 
@@ -808,4 +808,3 @@ TorchTensor int8_scaled_mm(
 #undef SGL_BIAS_DATA_PTR
 #undef SGL_MUTABLE_BYTE_PTR
 #undef SGL_NEW_EMPTY_1
-#undef SGL_NEW_EMPTY_2
