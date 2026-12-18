@@ -621,7 +621,11 @@ void cutlass_int8_scaled_mm_sm90(
     };
   }
 
-  auto workspace = SGL_NEW_EMPTY_1(mat_a, gemm_op.get_workspace_size(args), ScalarType::Byte);
+  const auto workspace_bytes = gemm_op.get_workspace_size(args);
+  OptionalTensor workspace;
+  if (workspace_bytes != 0) {
+    workspace.emplace(SGL_NEW_EMPTY_1(mat_a, workspace_bytes, ScalarType::Byte));
+  }
 
   auto stream = SGL_CURRENT_CUDA_STREAM(mat_a);
 
@@ -631,7 +635,7 @@ void cutlass_int8_scaled_mm_sm90(
       "gemm cannot implement, error: ",
       cutlassGetStatusString(can_implement));
 
-  auto status = gemm_op(args, SGL_MUTABLE_BYTE_PTR(workspace), stream);
+  auto status = gemm_op(args, workspace ? SGL_MUTABLE_BYTE_PTR(*workspace) : nullptr, stream);
   STD_TORCH_CHECK(
       status == cutlass::Status::kSuccess, "gemm executioin failed, error: ", cutlassGetStatusString(status));
 }

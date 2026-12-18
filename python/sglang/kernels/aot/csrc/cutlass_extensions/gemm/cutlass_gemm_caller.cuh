@@ -5,6 +5,7 @@
 
 // clang-format will break include orders
 // clang-format off
+#include <optional>
 #include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/ops.h>
 #include <torch/headeronly/core/Layout.h>
@@ -55,15 +56,19 @@ void cutlass_gemm_caller(
   GemmOp gemm_op;
   CUTLASS_CHECK(gemm_op.can_implement(args));
 
-  size_t workspace_size = gemm_op.get_workspace_size(args);
-  auto workspace = torch::stable::empty(
-      {static_cast<int64_t>(workspace_size)},
-      torch::headeronly::ScalarType::Byte,
-      torch::headeronly::Layout::Strided,
-      device);
+  const size_t workspace_size = gemm_op.get_workspace_size(args);
+  std::optional<torch::stable::Tensor> workspace;
+  if (workspace_size != 0) {
+    workspace.emplace(
+        torch::stable::empty(
+            {static_cast<int64_t>(workspace_size)},
+            torch::headeronly::ScalarType::Byte,
+            torch::headeronly::Layout::Strided,
+            device));
+  }
 
   auto stream = sgl_kernel::stable::get_current_cuda_stream(device.index());
 
-  cutlass::Status status = gemm_op.run(args, workspace.mutable_data_ptr(), stream);
+  cutlass::Status status = gemm_op.run(args, workspace ? workspace->mutable_data_ptr() : nullptr, stream);
   CUTLASS_CHECK(status);
 }
