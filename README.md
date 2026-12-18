@@ -15,7 +15,17 @@ Each native wheel was reused unchanged across the listed PyTorch runtimes. This 
 
 Use the official [sgl-flash-mla 1.0.5](https://pypi.org/project/sgl-flash-mla/1.0.5/) wheel. It already uses the stable ABI. Its package metadata requires PyTorch 2.14.1 or newer.
 
-**Performance:** On H100 with PyTorch 2.15, eager FP8 GEMM took 8.36 → 10.74 µs and InfLLM took 21.89 → 28.24 µs. CUDA Graph replay was essentially unchanged. With FA3 held fixed, Qwen2.5-0.5B-Instruct W8A8 throughput fell 0.94% at batch 1 and 1.17% at batch 8 versus a local upstream build. Greedy tokens and top-5 logprobs matched exactly.
+### Performance
+
+H100, PyTorch 2.15 runtime, local upstream build versus [this fork](https://github.com/janeyx99/SGLang-ABI-Stable/commit/b821bfadaa3b16aeb9374e50119bcd8f83f258e5) built with PyTorch 2.11. Median latency in µs per call across four launches per build:
+
+| Operator | Upstream eager | Stable ABI eager | Upstream graph replay | Stable ABI graph replay |
+| --- | ---: | ---: | ---: | ---: |
+| INT8 GEMM (5 × 896 × 1152) | 11.41 | 11.87 | 3.24 | 3.24 |
+| FP8 GEMM (128 × 4096 × 4096) | 7.90 | 8.79 | 6.64 | 6.63 |
+| InfLLM stage 1 (Q=256, K=32, head dim 128) | 20.44 | 24.85 | 11.86 | 11.84 |
+
+For Qwen2.5-0.5B-Instruct W8A8 with eager prefill and CUDA graph decode, mean throughput was 613.6 → 612.2 tokens/s at batch 1 and 4522.6 → 4515.1 at batch 8 (64 generated tokens per request, published FA3 held fixed). The differences were about 0.2% and the run ranges overlapped. Greedy tokens and top-5 logprobs matched exactly.
 
 ### Install this fork
 
